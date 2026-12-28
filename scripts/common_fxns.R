@@ -28,28 +28,20 @@ get_spp_vuln <- function() {
   return(df)
 }
 
-calc_cellrange <- function(i, yslice_w, res = 0.05) {
-  ### set the number of row slices by cell_id: because cell_id scans rowwise,
-  ### row 1 is 1-7200, 2 is 7201-14400, etc.
-  x_px     <- 360 / res                  ### number of pixels in x axis
-  px_per_deg <- 1 / res                  ### number of pixels per deg
-
-  yrange_deg <- 90 - c((i-1), i) * yslice_w
-  yrange_row  <- (90 - yrange_deg) * px_per_deg + c(1, 0) ### pad first by 1
-  cellrange <- c(min(yrange_row - 1) * x_px + 1, max(yrange_row) * x_px)
-}
-
 get_sdm <- function(aphia_id,
                     scenario = c('Current',
                                   'RCP26_2050', 'RCP26_2100',
                                   'RCP45_2050', 'RCP45_2100',
                                   'RCP85_2050', 'RCP85_2100'),
-                    cellrange = NULL,    ### one or two numeric values for cell_id
+                    rowrange = NULL,     ### one or two numeric values for grid row (1 = northmost)
+                    colrange = NULL,     ### one or two numeric values for grid col (1 = westmost)
                     apply_thresh = TRUE,
                     batch_size = 1000,   ### files per duckdb query - tune on server
                     threads = 60,        ### cap duckdb worker threads - shared server!
                     memory_limit = '300GB') { ### cap duckdb memory - shared server!
-  filestem <- here_aquax('sdm_by_id/FINAL_EMSDM_EMMEAN_SP_%s.parquet')
+  ### sdm_by_rc files carry integer `row` and `col` (1-indexed, row 1 = north,
+  ### col 1 = west, on the 0.05 deg global grid - 7200 cols, 3600 rows)
+  filestem <- here_aquax('sdm_by_rc/FINAL_EMSDM_EMMEAN_SP_%s.parquet')
   all_files <- sprintf(filestem, aphia_id)
 
   batches <- split(all_files, ceiling(seq_along(all_files) / batch_size))
@@ -83,7 +75,7 @@ get_sdm <- function(aphia_id,
       select_cols <- paste(scen_exprs, collapse = ', ')
       keep_clause <- paste0("(", paste(scenario, ">= cutoff", collapse = ' OR '), ")")
       query_str <- paste0(
-        "SELECT cell_id, cutoff, ", select_cols, ", ",
+        "SELECT \"row\", \"col\", cutoff, ", select_cols, ", ",
         "CAST(regexp_extract(filename, '_SP_([0-9]+)\\.parquet$', 1) AS INTEGER) AS aphia_id ",
         "FROM read_parquet(", file_list_sql, ", filename=true, union_by_name=true) ",
         "WHERE ", keep_clause
@@ -91,16 +83,21 @@ get_sdm <- function(aphia_id,
     } else {
       select_cols <- paste(scenario, collapse = ', ')
       query_str <- paste0(
-        "SELECT cell_id, cutoff, ", select_cols, ", ",
+        "SELECT \"row\", \"col\", cutoff, ", select_cols, ", ",
         "CAST(regexp_extract(filename, '_SP_([0-9]+)\\.parquet$', 1) AS INTEGER) AS aphia_id ",
         "FROM read_parquet(", file_list_sql, ", filename=true, union_by_name=true)"
       )
     }
-    if(!is.null(cellrange)) {
-
+    ### optional row and/or col filters; either, both, or neither may be given
+    range_clauses <- c(
+      if(!is.null(rowrange)) paste0("\"row\" >= ", min(rowrange), " AND \"row\" <= ", max(rowrange)),
+      if(!is.null(colrange)) paste0("\"col\" >= ", min(colrange), " AND \"col\" <= ", max(colrange))
+    )
+    if(length(range_clauses) > 0) {
       query_str <- paste0(
         query_str,
-        if(apply_thresh) " AND cell_id <= " else " WHERE cell_id <= ", max(cellrange), " AND cell_id >= ", min(cellrange)
+        if(apply_thresh) " AND " else " WHERE ",
+        paste(range_clauses, collapse = " AND ")
       )
     }
     DBI::dbGetQuery(con, query_str)
@@ -113,28 +110,27 @@ get_sdm <- function(aphia_id,
   return(df)
 }
 
-cell_id_to_xy <- function(df, cell_id_col = 'cell_id', res = 0.05, drop = TRUE) {
-  ncols   <- as.integer(360 / res)
-  ids     <- df[[cell_id_col]]
-  col_idx <- ((ids - 1L) %% ncols) + 1L
-  row_idx <- ((ids - 1L) %/% ncols) + 1L
+### Row/col (as in sdm_by_rc) -> cell-center x/y in degrees on the global 0.05 deg
+### grid: row 1 is the northmost row, col 1 the westmost column.
+rc_to_xy <- function(df, row_col = 'row', col_col = 'col', res = 0.05, drop = TRUE) {
+  row_idx <- df[[row_col]]
+  col_idx <- df[[col_col]]
   df <- df |>
     fmutate(x = round(col_idx * res - 180 - res/2, 3),
             y = round(90 - row_idx * res + res/2,  3)) |>
     select(x, y, everything())
-  if(drop) df <- df |> select(-cell_id)
+  if(drop) df <- df |> select(-all_of(c(row_col, col_col)))
   return(df)
 }
 
-xy_to_cell_id <- function(df, x_col = 'x', y_col = 'y', res = 0.05, drop = TRUE) {
-  ncols   <- as.integer(360 / res)
-  x       <- df[[x_col]]
-  y       <- df[[y_col]]
-  col_idx <- as.integer(round((x + 180 + res/2) / res))
-  row_idx <- as.integer(round((90 - y + res/2) / res))
+### Cell-center x/y in degrees -> row/col.
+xy_to_rc <- function(df, x_col = 'x', y_col = 'y', res = 0.05, drop = TRUE) {
+  x <- df[[x_col]]
+  y <- df[[y_col]]
   df <- df |>
-    fmutate(cell_id = (row_idx - 1L) * ncols + col_idx) |>
-    select(cell_id, everything())
+    fmutate(row = as.integer(round((90 - y + res/2) / res)),
+            col = as.integer(round((x + 180 + res/2) / res))) |>
+    select(row, col, everything())
   if(drop) df <- df |> select(-all_of(c(x_col, y_col)))
   return(df)
 }
@@ -290,4 +286,11 @@ plot_marginal <- function(df,
 ensure_parent_dir <- function(path) {
   dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
   invisible(path)
+}
+
+### Fingerprint input files (name, size, mtime) for stage-cache settings, so a
+### stage reruns when an upstream file is rebuilt. Returns an unnamed character vector.
+.file_stamp <- function(paths) {
+  if (!all(file.exists(paths))) stop("Missing input file(s): ", paste(paths[!file.exists(paths)], collapse = ", "))
+  unname(paste(basename(paths), file.size(paths), as.numeric(file.mtime(paths))))
 }

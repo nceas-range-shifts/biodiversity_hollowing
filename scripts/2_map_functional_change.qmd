@@ -35,6 +35,21 @@ For each pixel, identify for each scenario the changes in functional entity comp
 
 Once complete for each taxon, then combine and calculate across all taxa.
 
+### Settings
+
+```{r settings}
+progress <- 'terse'     ### 'verbose', 'terse', or 'quiet' (verbose is chatty: one line per FE slice)
+force    <- FALSE       ### TRUE ignores the stage cache and rebuilds every stage
+
+scenario <- c('current', 'rcp45_2050', 'rcp85_2050')
+
+res      <- 0.05             ### grid resolution (deg) of sdm_by_rc
+yslice_w <- 5                ### slice width in degrees of latitude
+
+behr_crs <- '+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs'
+behr_res <- 5000             ### Behrmann resolution (m)
+```
+
 ```{r attach packages}
 #| message: false
 #| 
@@ -105,66 +120,86 @@ table(spp_fe_df$wcol)
 
 For each FE, create a composition map.  "Map" is a parquet file containing columns:
 
-* cell_id (integer) - was x, y (numeric): x/y in degrees for a pixel
+* row, col (integer): grid row (1 = northmost) and column (1 = westmost) of each 0.05 degree pixel (was x, y in degrees, then cell_id)
 * stat: the statistic described in this observation: n, persistence, colonization, extirpation, SSI
 * rcp45_2050: projected value of this stat for this pixel for this scenario
 * rcp85_2050: projected value of this stat for this pixel for this scenario
 
+Each FE is a cached stage: it is skipped when its output parquet exists and its manifest (in `logs/stage_cache/functional_change_fe/`) matches the current scenarios, slice width, and species list.  Within an FE, finished slices are kept in `tmp/` so an interrupted run resumes.
+
 ```{r iterate over FEs}
 fe_vec <- spp_fe_df$fe |> unique()
 
-scenario <- c('current', 'rcp45_2050', 'rcp85_2050')
+out_fstem <- here::here('_output/fe_turnover_maps/turnover_by_fe/fe_turnover_%s.parquet') 
+dir.create(dirname(out_fstem), recursive = TRUE, showWarnings = FALSE)
+mfstem_fe <- here::here('logs/stage_cache/functional_change_fe/fe_%s.json')
+
+### slice the globe into horizontal bands of grid rows (sdm_by_rc is indexed by
+### row/col; row 1 is the northmost row)
+yslice_n   <- 180 / yslice_w   ### number of horizontal slices
+px_per_deg <- 1 / res          ### grid rows per degree latitude
+future_scens <- scenario[scenario != 'current']
 
 for(f_e in fe_vec) {
   ### f_e <- fe_vec[1]
 
-  out_fstem <- here::here('_output/fe_turnover_maps/turnover_by_fe/fe_turnover_%s.parquet') 
-   
   out_f <- sprintf(out_fstem, f_e)
-  if(file.exists(out_f)) next()
-
-  message(paste0('Creating ', basename(out_f), '\n'))
-
   fe_df <- spp_fe_df |>
-      filter(fe == f_e)
+    filter(fe == f_e)
+
+  ### stage cache: settings include a hash of the species list
+  mpath_fe <- sprintf(mfstem_fe, f_e)
+  set_fe <- list(fe = f_e, scenario = scenario, yslice_w = yslice_w, res = res,
+                 spp_hash = rlang::hash(sort(unique(fe_df$aphia_id))))
+  if(.stage_cached(mpath_fe, set_fe, out_f, force)) {
+    .progress_msg(progress, 'verbose', '✅ ', f_e, ': cached, skipping')
+    next()
+  }
+
+  .progress_msg(progress, 'terse', '🔬 ', f_e, ': building ', basename(out_f), ' (',
+                length(unique(fe_df$aphia_id)), ' species, ', yslice_n, ' slices)')
   
   #########################################
   ### iterate slices for taxon/stressor ###
   #########################################
 
   tmp_out_fstem <- here::here('tmp/fe_turnover/fe_turnover_%s_%s.parquet')
-  if(!dir.exists(dirname(tmp_out_fstem))) dir.create(dirname(tmp_out_fstem))
-  
-  ### set the number of row slices by cell_id: because cell_id scans rowwise,
-  ### row 1 is 1-7200, 2 is 7201-14400, etc.
-  yslice_w <- 5               ### slice width in degrees
-  yslice_n <- 180 / yslice_w  ### number of vertical slices
+  dir.create(dirname(tmp_out_fstem), recursive = TRUE, showWarnings = FALSE)
+
+  ### a forced rebuild must not reuse slices from an earlier run
+  if(force) {
+    unlink(list.files(dirname(tmp_out_fstem), full.names = TRUE,
+                      pattern = paste0('^fe_turnover_', f_e, '_[0-9]+_[0-9]+\\.parquet$')))
+  }
 
   slice_vec <- 1:yslice_n
 
   for(i in slice_vec) {
     ### i <- 2
-    ### generate cellrange for this slice of y rows
-    cellrange <- calc_cellrange(i, yslice_w)
+    ### first and last grid row of slice i (slice 1 = rows 1 to yslice_w * px_per_deg)
+    rowrange <- c((i - 1) * yslice_w * px_per_deg + 1, i * yslice_w * px_per_deg)
     
-    tmp_out_f <- sprintf(tmp_out_fstem, f_e, paste0(cellrange, collapse = '_'))
-    if(file.exists(tmp_out_f)) next()
+    tmp_out_f <- sprintf(tmp_out_fstem, f_e, paste0(rowrange, collapse = '_'))
+    if(file.exists(tmp_out_f)) {
+      .progress_msg(progress, 'verbose', '⏭️ ', f_e, ' slice ', i, '/', yslice_n, ': exists, skipping')
+      next()
+    }
+    .progress_msg(progress, 'verbose', '🔬 ', f_e, ' slice ', i, '/', yslice_n,
+                  ' (rows ', rowrange[1], '-', rowrange[2], ')')
     
     ########################################
     ###  get sdms for this slice and FE  ###
     ########################################
     sdm_df <- get_sdm(aphia_id = fe_df$aphia_id |> unique(), 
                       scenario = scenario,
-                      cellrange = cellrange,
+                      rowrange = rowrange,
                       apply_thresh = TRUE)
     if(nrow(sdm_df) == 0) {
       ### no spp here, save placeholder and move on!
+      .progress_msg(progress, 'verbose', '   (no cells in slice; writing placeholder)')
       write_parquet(data.frame(), tmp_out_f)
       next()
     }
-
-    ### FOR EACH SCENARIO:
-    future_scens <- scenario[scenario != 'current']
 
     ### Reclassify each spp/pixel as persistent, extirpated, or colonized
     sdm_reclass <- sdm_df |>
@@ -179,7 +214,7 @@ for(f_e in fe_vec) {
         X = seq_along(reclass_vec),
         FUN = function(i) {
           sdm_reclass |>
-            fgroup_by(cell_id) |>
+            fgroup_by(row, col) |>
             fsummarize(across(all_of(future_scens), \(z) sum(z == i)))
         }) |> 
       setNames(reclass_vec) |>
@@ -192,12 +227,12 @@ for(f_e in fe_vec) {
         FUN = function(sc) {
           ### sc <- future_scens[1]
           ssi_df <- sdm_summary |>
-            select(cell_id, stat, scenario = all_of(sc)) |>
+            select(row, col, stat, scenario = all_of(sc)) |>
             pivot_wider(names_from = 'stat', values_from = 'scenario') |>
             fmutate(ssi = 2 * persistence / (2 * persistence + extirpation + colonization)) |>
-            select(cell_id, !!sc := ssi)
+            select(row, col, !!sc := ssi)
         }) |>
-      purrr::reduce(.f = full_join, by = c('cell_id')) |>
+      purrr::reduce(.f = full_join, by = c('row', 'col')) |>
       fmutate(stat = 'ssi')
       
     ### write out to tmp file
@@ -217,7 +252,12 @@ for(f_e in fe_vec) {
   ) |>
     bind_rows()
 
-  arrow::write_parquet(complete_fe_turnover_df, out_f)
+  ### write to a temp path then move, so a partial file is never mistaken for done
+  arrow::write_parquet(complete_fe_turnover_df, paste0(out_f, '.part'))
+  file.rename(paste0(out_f, '.part'), out_f)
+  .write_stage_manifest(mpath_fe, set_fe, written = .timestamp(), n_rows = nrow(complete_fe_turnover_df))
+  .progress_msg(progress, 'terse', '✅ ', f_e, ': wrote ', basename(out_f), ' (',
+                nrow(complete_fe_turnover_df), ' rows)')
   
   unlink(tmp_fs)  ### clean up temp directory
 
@@ -226,15 +266,24 @@ for(f_e in fe_vec) {
 
 ### Combine FE maps
 
-```{r}
+Cached on the list of FEs and a hash of the time each FE stage was written, so rebuilding any FE invalidates this stage.  The stage writes three parquet files: FE turnover, number of species per cell, and number of FEs per cell.
+
+```{r combine maps}
 
 all_fe_turnover_f <- here('_output/fe_turnover_maps/all_fe_community_change.parquet')
+fe_nspp_map_f     <- here('_output/fe_turnover_maps/fe_nspp_maps.parquet')
+fe_nfe_map_f      <- here('_output/fe_turnover_maps/fe_nfe_maps.parquet')
 
-if(!file.exists(all_fe_turnover_f)) {
-  fe_map_fs <- list.files(here('_output/fe_turnover_maps/turnover_by_fe'), 
-                        pattern = 'fe_turnover.+.parquet', full.names = TRUE)
-  
-  fe_vec <- basename(fe_map_fs) |> str_remove_all('fe_turnover_|.parquet')
+mpath_all <- here('logs/stage_cache/functional_change_all.json')
+fe_written <- vapply(fe_vec, \(f_e) jsonlite::read_json(sprintf(mfstem_fe, f_e))$written, character(1))
+set_all <- list(fe_hash = rlang::hash(sort(fe_vec)),
+                fe_written_hash = rlang::hash(unname(fe_written[sort(names(fe_written))])))
+
+if(.stage_cached(mpath_all, set_all, c(all_fe_turnover_f, fe_nspp_map_f, fe_nfe_map_f), force)) {
+  .progress_msg(progress, 'terse', '✅ all FEs: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 all FEs: combining ', length(fe_vec), ' FE maps')
+  fe_map_fs <- sprintf(out_fstem, fe_vec)
   
   fe_maps <- lapply(X = fe_map_fs, 
                     FUN = \(z) {
@@ -247,15 +296,13 @@ if(!file.exists(all_fe_turnover_f)) {
   ### summarize total spp for FEs: 
   ### * current presence = persistence (already here) + extirpation (disappear in future)
   ### * future presence = persistence (still here) + colonization (new entrants)
-  fe_nspp_map_f <- here('_output/fe_turnover_maps/fe_nspp_maps.parquet')
-  if(!file.exists(fe_nspp_map_f)) {
-    nspp_maps <- fe_maps |>
-      fgroup_by(cell_id) |>
-      fsummarize(nspp_current = sum(rcp45_2050_extirpation + rcp45_2050_persistence),
-                 nspp_rcp45_2050 = sum(rcp45_2050_persistence + rcp45_2050_colonization),
-                 nspp_rcp85_2050 = sum(rcp85_2050_persistence + rcp85_2050_colonization))
-    write_parquet(nspp_maps, fe_nspp_map_f)
-  }
+  nspp_maps <- fe_maps |>
+    fgroup_by(row, col) |>
+    fsummarize(nspp_current = sum(rcp45_2050_extirpation + rcp45_2050_persistence),
+               nspp_rcp45_2050 = sum(rcp45_2050_persistence + rcp45_2050_colonization),
+               nspp_rcp85_2050 = sum(rcp85_2050_persistence + rcp85_2050_colonization))
+  write_parquet(nspp_maps, paste0(fe_nspp_map_f, '.part'))
+  file.rename(paste0(fe_nspp_map_f, '.part'), fe_nspp_map_f)
   
   ### summarize turnover for FEs.  First collapse FE presence to persistence,
   ### colonization, or extirpation.  Each FE is already summarized per
@@ -273,7 +320,7 @@ if(!file.exists(all_fe_turnover_f)) {
     fmutate(exists_current    = (rcp45_2050_extirpation | rcp45_2050_persistence),
             exists_rcp45_2050 = (rcp45_2050_persistence | rcp45_2050_colonization),
             exists_rcp85_2050 = (rcp85_2050_persistence | rcp85_2050_colonization)) |>
-    select(cell_id, fe, starts_with('exists'))
+    select(row, col, fe, starts_with('exists'))
   fe_status <- fe_exists |>
     fmutate(rcp45_2050_extirpation = exists_current & !exists_rcp45_2050,
             rcp45_2050_colonization = !exists_current & exists_rcp45_2050,
@@ -282,10 +329,10 @@ if(!file.exists(all_fe_turnover_f)) {
             rcp85_2050_colonization = !exists_current & exists_rcp85_2050,
             rcp85_2050_persistence = exists_current & exists_rcp85_2050)
 
-  ### Then sum up the three stats across the scenarios acrpss all FEs
+  ### Then sum up the three stats across the scenarios across all FEs
   fe_turnover <- fe_status |>
     select(-starts_with('exists')) |>
-    fgroup_by(cell_id) |>
+    fgroup_by(row, col) |>
     fsummarize(across(-fe, .fns = \(x) sum(as.numeric(x))))
   
   ### Then calc SSI for each scenario
@@ -294,42 +341,47 @@ if(!file.exists(all_fe_turnover_f)) {
               (2 * rcp45_2050_persistence + rcp45_2050_extirpation + rcp45_2050_colonization),
             rcp85_2050 = 2 * rcp85_2050_persistence / 
               (2 * rcp85_2050_persistence + rcp85_2050_extirpation + rcp85_2050_colonization)) |>
-    select(cell_id, rcp45_2050, rcp85_2050) |>
+    select(row, col, rcp45_2050, rcp85_2050) |>
     fmutate(stat = 'ssi')
   
   all_fe_turnover <- fe_turnover |>
     setNames(str_replace(names(fe_turnover), '2050_', '2050X')) |>
     select(-contains('ssi')) |>
-    pivot_longer(cols = -c(cell_id), names_to = c('.value', 'stat'), names_sep = 'X') |>
+    pivot_longer(cols = -c(row, col), names_to = c('.value', 'stat'), names_sep = 'X') |>
     rowbind(fe_ssi_df)
 
-  write_parquet(all_fe_turnover, all_fe_turnover_f)
+  write_parquet(all_fe_turnover, paste0(all_fe_turnover_f, '.part'))
+  file.rename(paste0(all_fe_turnover_f, '.part'), all_fe_turnover_f)
   
-  fe_nfe_map_f <- here('_output/fe_turnover_maps/fe_nfe_maps.parquet')
-  if(!file.exists(fe_nfe_map_f)) {
-    nfe_maps <- fe_exists |>
-      fgroup_by(cell_id) |>
-      fsummarize(nfe_current = sum(exists_current),
-                 nfe_rcp45_2050 = sum(exists_rcp45_2050),
-                 nfe_rcp85_2050 = sum(exists_rcp85_2050))
-    write_parquet(nfe_maps, fe_nfe_map_f)
-  }
+  nfe_maps <- fe_exists |>
+    fgroup_by(row, col) |>
+    fsummarize(nfe_current = sum(exists_current),
+               nfe_rcp45_2050 = sum(exists_rcp45_2050),
+               nfe_rcp85_2050 = sum(exists_rcp85_2050))
+  write_parquet(nfe_maps, paste0(fe_nfe_map_f, '.part'))
+  file.rename(paste0(fe_nfe_map_f, '.part'), fe_nfe_map_f)
 
-
+  ### manifest LAST: all three outputs exist
+  .write_stage_manifest(mpath_all, set_all, written = .timestamp(), n_rows = nrow(all_fe_turnover))
+  .progress_msg(progress, 'terse', '✅ all FEs: wrote ', basename(all_fe_turnover_f), ' (',
+                nrow(all_fe_turnover), ' rows), ', basename(fe_nspp_map_f), ', ', basename(fe_nfe_map_f))
 }
 ```
 
 ### Write out raster outputs
 
-Reproject lat/long into Behrmann equal area projections for MS figure displays.  For turnover and functional richness, save out the results as two-layer raster (one for each future scenario).
+Reproject lat/long into Behrmann equal area projections for MS figure displays.  For turnover and functional richness, save out the results as two-layer raster (one for each future scenario).  Each raster is a cached stage keyed on the combined stage's manifest and the grid/projection settings.
 
 ```{r}
 base_rast <- rast(ext(-180, 180, -90, 90),
-                  resolution = 0.05,
+                  resolution = res,
                   crs = 'epsg:4326')
 behr_rast <- base_rast |>
-  project(y = '+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs', 
-          res = 5000)
+  project(y = behr_crs, res = behr_res)
+
+### upstream stage timestamp, so a rebuilt parquet invalidates the rasters
+all_written <- jsonlite::read_json(mpath_all)$written
+set_rast <- list(upstream = all_written, res = res, behr_crs = behr_crs, behr_res = behr_res)
 ```
 
 ::: panel-tabset
@@ -340,17 +392,25 @@ behr_rast <- base_rast |>
 all_fe_turnover_df <- read_parquet(all_fe_turnover_f) 
 
 turnover_out_f <- here('_output/fe_turnover_maps/all_fe_turnover.tif')
+mpath_turn <- here('logs/stage_cache/functional_change_turnover_rast.json')
 
-if(!file.exists(turnover_out_f)) {
-
+if(.stage_cached(mpath_turn, set_rast, turnover_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ FE turnover raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 FE turnover raster: building')
   ssi_r <- all_fe_turnover_df |>
     fsubset(stat == 'ssi') |>
     select(-stat) |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
   turnover_r <- 1 - ssi_r
-  writeRaster(turnover_r, turnover_out_f)
+  ### write to a temp path then move, so a partial file is never mistaken for done
+  tmp_f <- paste0(turnover_out_f, '.part.tif')
+  writeRaster(turnover_r, tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, turnover_out_f)
+  .write_stage_manifest(mpath_turn, set_rast, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ FE turnover raster: wrote ', basename(turnover_out_f))
 }
 
 plot(rast(turnover_out_f), main = 'spp turnover')
@@ -361,28 +421,38 @@ plot(rast(turnover_out_f), main = 'spp turnover')
 ```{r turnover rasters 2}
 
 turnover_ext_out_f <- here('_output/fe_turnover_maps/all_fe_turnover_extirp.tif')
+mpath_ext <- here('logs/stage_cache/functional_change_turnover_extirp_rast.json')
+### also depends on the turnover raster above
+set_ext <- c(set_rast, list(turnover_rast_written = jsonlite::read_json(mpath_turn)$written))
 
-if(!file.exists(turnover_ext_out_f)) {
+if(.stage_cached(mpath_ext, set_ext, turnover_ext_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ FE extirp turnover raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 FE extirp turnover raster: building')
   extirp_r <- all_fe_turnover_df |>
     fsubset(stat == 'extirpation') |>
     select(-stat) |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
   coloniz_r <- all_fe_turnover_df |>
     fsubset(stat == 'colonization') |>
     select(-stat) |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
   extirp_ratio <- extirp_r / (extirp_r + coloniz_r)
 
   turnover_r <- rast(turnover_out_f)
 
   turnover_ext_r <- turnover_r * extirp_ratio
-  writeRaster(turnover_ext_r, turnover_ext_out_f)
+  tmp_f <- paste0(turnover_ext_out_f, '.part.tif')
+  writeRaster(turnover_ext_r, tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, turnover_ext_out_f)
+  .write_stage_manifest(mpath_ext, set_ext, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ FE extirp turnover raster: wrote ', basename(turnover_ext_out_f))
 }
 
 plot(rast(turnover_ext_out_f), main = 'FE turnover (extirp only)')
@@ -393,22 +463,30 @@ plot(rast(turnover_ext_out_f), main = 'FE turnover (extirp only)')
 
 ```{r FE richness rasters}
 fe_rich_out_f <- here('_output/fe_turnover_maps/all_fe_richness.tif')
+mpath_rich <- here('logs/stage_cache/functional_change_richness_rast.json')
 
-if(!file.exists(fe_rich_out_f)) {
+if(.stage_cached(mpath_rich, set_rast, fe_rich_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ FE richness raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 FE richness raster: building')
   nfe_df <- all_fe_turnover_df |>
     pivot_longer(cols = c('rcp45_2050', 'rcp85_2050'), names_to = 'scenario', values_to = 'value') |>
     pivot_wider(names_from = stat, values_from = value) |>
     fmutate(fe_r_current = persistence + extirpation,
             fe_r_future  = colonization + persistence) |>
-    select(cell_id, scenario, fe_r_current, fe_r_future) |>
+    select(row, col, scenario, fe_r_current, fe_r_future) |>
     pivot_wider(names_from = scenario, values_from = fe_r_future)
 
   nfe_r <- nfe_df |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
-  writeRaster(round(nfe_r), fe_rich_out_f)
+  tmp_f <- paste0(fe_rich_out_f, '.part.tif')
+  writeRaster(round(nfe_r), tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, fe_rich_out_f)
+  .write_stage_manifest(mpath_rich, set_rast, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ FE richness raster: wrote ', basename(fe_rich_out_f))
 }
 plot(rast(fe_rich_out_f), main = 'fe richness')
 
@@ -417,22 +495,28 @@ plot(rast(fe_rich_out_f), main = 'fe richness')
 #### Spp Richness (FE spp only)
 
 ```{r Spp-FE richness rasters}
-fe_rich_out_f <- here('_output/fe_turnover_maps/fe_spp_richness.tif')
+fe_spp_rich_out_f <- here('_output/fe_turnover_maps/fe_spp_richness.tif')
+mpath_spp_rich <- here('logs/stage_cache/functional_change_spp_richness_rast.json')
 
-if(!file.exists(fe_rich_out_f)) {
-
-  fe_nspp_df <- arrow::read_parquet(here('_output/fe_turnover_maps/fe_nspp_maps.parquet'))
+if(.stage_cached(mpath_spp_rich, set_rast, fe_spp_rich_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ FE-spp richness raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 FE-spp richness raster: building')
+  fe_nspp_df <- arrow::read_parquet(fe_nspp_map_f)
 
   fe_nspp_r <- fe_nspp_df |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
-  writeRaster(round(fe_nspp_r), fe_rich_out_f)
+  tmp_f <- paste0(fe_spp_rich_out_f, '.part.tif')
+  writeRaster(round(fe_nspp_r), tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, fe_spp_rich_out_f)
+  .write_stage_manifest(mpath_spp_rich, set_rast, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ FE-spp richness raster: wrote ', basename(fe_spp_rich_out_f))
 }
-plot(rast(fe_rich_out_f), main = 'spp richness (fe spp only)')
+plot(rast(fe_spp_rich_out_f), main = 'spp richness (fe spp only)')
 
 ```
 
 :::
-

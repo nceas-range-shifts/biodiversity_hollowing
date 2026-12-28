@@ -32,6 +32,22 @@ For each pixel, identify for each scenario the changes in community composition 
 
 Once complete for each taxon, then combine and calculate across all taxa.
 
+### Settings
+
+```{r settings}
+progress <- 'verbose'   ### 'verbose', 'terse', or 'quiet'
+force    <- FALSE       ### TRUE ignores the stage cache and rebuilds every stage
+
+scenario <- c('current', 'rcp45_2050', 'rcp85_2050')
+
+res <- 0.05                  ### grid resolution (deg) of sdm_by_rc
+yslice_w_default <- 5        ### slice width in degrees of latitude
+yslice_w_fish    <- 2        ### fish is a huge taxon, so use smaller slices
+
+behr_crs <- '+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs'
+behr_res <- 5000             ### Behrmann resolution (m)
+```
+
 ```{r attach packages}
 #| message: false
 #| 
@@ -71,57 +87,78 @@ spp_tx_df <- aquax_meta |>
 
 For each taxon, create a composition map.  "Map" is a parquet file containing columns:
 
-* cell_id (integer): id for each pixel (was x, y (numeric): x/y in degrees for a pixel)
+* row, col (integer): grid row (1 = northmost) and column (1 = westmost) of each 0.05 degree pixel (was x, y in degrees, then cell_id)
 * stat: the statistic described in this observation: n, persistence, colonization, extirpation, SSI
 * rcp45_2050: projected value of this stat for this pixel for this scenario
 * rcp85_2050: projected value of this stat for this pixel for this scenario
 
+Each taxon is a cached stage: it is skipped when its output parquet exists and its manifest (in `logs/stage_cache/`) matches the current scenarios, slice width, and species list.  Within a taxon, finished slices are kept in `tmp/` so an interrupted run resumes.
+
 ```{r iterate over taxa}
 tx_vec <- spp_tx_df$taxon |> unique() |> sort()
 
-scenario <- c('current', 'rcp45_2050', 'rcp85_2050')
+out_fstem <- here::here('_output/spp_turnover_maps/turnover_by_taxon/tx_turnover_%s.parquet') 
+dir.create(dirname(out_fstem), recursive = TRUE, showWarnings = FALSE)
 
 for(tx in tx_vec) {
   ### tx <- tx_vec[1]
 
-  out_fstem <- here::here('_output/spp_turnover_maps/turnover_by_taxon/tx_turnover_%s.parquet') 
-   
   out_f <- sprintf(out_fstem, tx)
-  if(file.exists(out_f)) next()
-
-  message(paste0('Creating ', basename(out_f), '\n'))
-
   tx_df <- spp_tx_df |>
-      filter(taxon == tx)
-  
+    filter(taxon == tx)
+
+  ### slice the globe into horizontal bands of grid rows (sdm_by_rc is indexed by
+  ### row/col; row 1 is the northmost row)
+  yslice_w <- ifelse(tx == 'fish', yslice_w_fish, yslice_w_default)
+  yslice_n <- 180 / yslice_w              ### number of horizontal slices
+  px_per_deg <- 1 / res                   ### grid rows per degree latitude
+
+  ### stage cache: settings include a hash of the species list
+  mpath_tx <- here(sprintf('logs/stage_cache/community_change_tx_%s.json', tx))
+  set_tx <- list(taxon = tx, scenario = scenario, yslice_w = yslice_w, res = res,
+                 spp_hash = rlang::hash(sort(unique(tx_df$aphia_id))))
+  if(.stage_cached(mpath_tx, set_tx, out_f, force)) {
+    .progress_msg(progress, 'terse', '✅ ', tx, ': cached, skipping')
+    next()
+  }
+
+  .progress_msg(progress, 'terse', '🔬 ', tx, ': building ', basename(out_f), ' (',
+                length(unique(tx_df$aphia_id)), ' species, ', yslice_n, ' slices)')
+
   #########################################
   ### iterate slices for taxon/stressor ###
   #########################################
 
   tmp_out_fstem <- here::here('tmp/tx_turnover/tx_turnover_%s_%s.parquet')
-  if(!dir.exists(dirname(tmp_out_fstem))) dir.create(dirname(tmp_out_fstem))
-  
-  ### set the number of row slices by cell_id: because cell_id scans rowwise,
-  ### row 1 is 1-7200, 2 is 7201-14400, etc.
-  yslice_w <- ifelse(tx == 'fish', 2, 5)  ### slice width in degrees (fish is huge taxon, smaller slices!)
-  yslice_n <- 180 / yslice_w              ### number of horizontal slices
+  dir.create(dirname(tmp_out_fstem), recursive = TRUE, showWarnings = FALSE)
+
+  ### a forced rebuild must not reuse slices from an earlier run
+  if(force) {
+    unlink(list.files(dirname(tmp_out_fstem), full.names = TRUE,
+                      pattern = paste0('^tx_turnover_', tx, '_[0-9]+_[0-9]+\\.parquet$')))
+  }
 
   slice_vec <- 1:yslice_n
 
   for(i in slice_vec) {
     ### i <- 2
-    ### generate cellrange for this slice of y rows
-    cellrange <- calc_cellrange(i, yslice_w)
+    ### first and last grid row of slice i (slice 1 = rows 1 to yslice_w * px_per_deg)
+    rowrange <- c((i - 1) * yslice_w * px_per_deg + 1, i * yslice_w * px_per_deg)
      
-    tmp_out_f <- sprintf(tmp_out_fstem, tx, paste0(cellrange, collapse = '_'))
-    if(file.exists(tmp_out_f)) next()
+    tmp_out_f <- sprintf(tmp_out_fstem, tx, paste0(rowrange, collapse = '_'))
+    if(file.exists(tmp_out_f)) {
+      .progress_msg(progress, 'verbose', '⏭️ ', tx, ' slice ', i, '/', yslice_n, ': exists, skipping')
+      next()
+    }
+    .progress_msg(progress, 'verbose', '🔬 ', tx, ' slice ', i, '/', yslice_n,
+                  ' (rows ', rowrange[1], '-', rowrange[2], ')')
     
     #########################################
     ### get sdms for this slice and taxon ###
     #########################################
     sdm_df <- get_sdm(aphia_id = tx_df$aphia_id |> unique(), 
                       scenario = scenario,
-                      cellrange = cellrange,
+                      rowrange = rowrange,
                       apply_thresh = TRUE)
 
     ### FOR EACH SCENARIO:
@@ -140,7 +177,7 @@ for(tx in tx_vec) {
         X = seq_along(reclass_vec),
         FUN = function(i) {
           sdm_reclass |>
-            fgroup_by(cell_id) |>
+            fgroup_by(row, col) |>
             fsummarize(across(all_of(future_scens), \(z) sum(z == i)))
         }) |> 
       setNames(reclass_vec) |>
@@ -149,8 +186,9 @@ for(tx in tx_vec) {
 
     if(nrow(sdm_summary) == 0) {
       ### for empty set, write out placeholder files
-        arrow::write_parquet(data.frame(), tmp_out_f)
-        next()
+      .progress_msg(progress, 'verbose', '   (no cells in slice; writing placeholder)')
+      arrow::write_parquet(data.frame(), tmp_out_f)
+      next()
     }
     
     ### Calculate SSI from persistence/extirp/colonization
@@ -159,12 +197,12 @@ for(tx in tx_vec) {
         FUN = function(sc) {
           ### sc <- future_scens[1]
           ssi_df <- sdm_summary |>
-            select(cell_id, stat, scenario = all_of(sc)) |>
+            select(row, col, stat, scenario = all_of(sc)) |>
             pivot_wider(names_from = 'stat', values_from = 'scenario') |>
             fmutate(ssi = 2 * persistence / (2 * persistence + extirpation + colonization)) |>
-            select(cell_id, !!sc := ssi)
+            select(row, col, !!sc := ssi)
         }) |>
-      purrr::reduce(.f = full_join, by = c('cell_id')) |>
+      purrr::reduce(.f = full_join, by = c('row', 'col')) |>
       fmutate(stat = 'ssi')
       
     ### write out to tmp file
@@ -184,7 +222,12 @@ for(tx in tx_vec) {
   ) |>
     rowbind()
 
-  arrow::write_parquet(complete_tx_turnover_df, out_f)
+  ### write to a temp path then move, so a partial file is never mistaken for done
+  arrow::write_parquet(complete_tx_turnover_df, paste0(out_f, '.part'))
+  file.rename(paste0(out_f, '.part'), out_f)
+  .write_stage_manifest(mpath_tx, set_tx, written = .timestamp(), n_rows = nrow(complete_tx_turnover_df))
+  .progress_msg(progress, 'terse', '✅ ', tx, ': wrote ', basename(out_f), ' (',
+                nrow(complete_tx_turnover_df), ' rows)')
   
   unlink(tmp_fs)  ### clean up temp directory
 
@@ -193,15 +236,23 @@ for(tx in tx_vec) {
 
 ### Combine taxa maps
 
+Cached on the list of taxa and the time each taxon stage was written, so rebuilding any taxon invalidates this stage.
+
 ```{r combine maps}
 
 all_spp_turnover_f <- here('_output/spp_turnover_maps/all_spp_community_change.parquet')
 
-if(!file.exists(all_spp_turnover_f)) {
-  tx_map_fs <- list.files(here('_output/spp_turnover_maps/turnover_by_taxon'), 
-                        pattern = 'tx_turnover.+.parquet', full.names = TRUE)
-  
-  tx_vec <- basename(tx_map_fs) |> str_remove_all('tx_turnover_|.parquet')
+mpath_all <- here('logs/stage_cache/community_change_all.json')
+set_all <- list(taxa = tx_vec,
+                tx_written = vapply(tx_vec, \(tx) {
+                  jsonlite::read_json(here(sprintf('logs/stage_cache/community_change_tx_%s.json', tx)))$written
+                }, character(1)) |> unname())
+
+if(.stage_cached(mpath_all, set_all, all_spp_turnover_f, force)) {
+  .progress_msg(progress, 'terse', '✅ all taxa: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 all taxa: combining ', length(tx_vec), ' taxon maps')
+  tx_map_fs <- sprintf(out_fstem, tx_vec)
   
   tx_maps <- lapply(X = tx_map_fs, 
                     FUN = \(z) {
@@ -212,40 +263,47 @@ if(!file.exists(all_spp_turnover_f)) {
     rowbind(idcol = 'taxon')
   
   all_maps <- tx_maps |>
-    fgroup_by(cell_id) |>
-    fsummarize(across(-c(cell_id, taxon), sum))
+    fgroup_by(row, col) |>
+    fsummarize(across(-c(row, col, taxon), sum))
   
   pers_colo_extirp <- all_maps |>
     setNames(str_replace(names(all_maps), '2050_', '2050X')) |>
     select(-contains('ssi')) |>
     ### names_to = '.value' to keep portion of existing col names
-    pivot_longer(cols = -c(cell_id), names_to = c('.value', 'stat'), names_sep = 'X')
+    pivot_longer(cols = -c(row, col), names_to = c('.value', 'stat'), names_sep = 'X')
   
   ssi_df <- all_maps |>
     fmutate(rcp45_2050 = 2 * rcp45_2050_persistence / 
               (2 * rcp45_2050_persistence + rcp45_2050_extirpation + rcp45_2050_colonization),
             rcp85_2050 = 2 * rcp85_2050_persistence / 
               (2 * rcp85_2050_persistence + rcp85_2050_extirpation + rcp85_2050_colonization)) |>
-    select(cell_id, rcp45_2050, rcp85_2050) |>
+    select(row, col, rcp45_2050, rcp85_2050) |>
     fmutate(stat = 'ssi')
   
   all_spp_turnover <- rowbind(pers_colo_extirp, ssi_df)
   
-  write_parquet(all_spp_turnover, all_spp_turnover_f)
+  write_parquet(all_spp_turnover, paste0(all_spp_turnover_f, '.part'))
+  file.rename(paste0(all_spp_turnover_f, '.part'), all_spp_turnover_f)
+  .write_stage_manifest(mpath_all, set_all, written = .timestamp(), n_rows = nrow(all_spp_turnover))
+  .progress_msg(progress, 'terse', '✅ all taxa: wrote ', basename(all_spp_turnover_f), ' (',
+                nrow(all_spp_turnover), ' rows)')
 }
 ```
 
 ### Write out raster outputs
 
-Reproject lat/long into Behrmann equal area projections for MS figure displays.  For turnover and species richness, save out the results as two-layer raster (one for each future scenario).
+Reproject lat/long into Behrmann equal area projections for MS figure displays.  For turnover and species richness, save out the results as two-layer raster (one for each future scenario).  Each raster is a cached stage keyed on the combined parquet's manifest and the grid/projection settings.
 
 ```{r}
 base_rast <- rast(ext(-180, 180, -90, 90),
-                  resolution = 0.05,
+                  resolution = res,
                   crs = 'epsg:4326')
 behr_rast <- base_rast |>
-  project(y = '+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs', 
-          res = 5000)
+  project(y = behr_crs, res = behr_res)
+
+### upstream stage timestamp, so a rebuilt parquet invalidates the rasters
+all_written <- jsonlite::read_json(mpath_all)$written
+set_rast <- list(upstream = all_written, res = res, behr_crs = behr_crs, behr_res = behr_res)
 ```
 
 ::: panel-tabset
@@ -256,17 +314,25 @@ behr_rast <- base_rast |>
 all_spp_turnover_df <- read_parquet(all_spp_turnover_f) 
 
 turnover_out_f <- here('_output/spp_turnover_maps/all_spp_turnover.tif')
+mpath_turn <- here('logs/stage_cache/community_change_turnover_rast.json')
 
-if(!file.exists(turnover_out_f)) {
-
+if(.stage_cached(mpath_turn, set_rast, turnover_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ turnover raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 turnover raster: building')
   ssi_r <- all_spp_turnover_df |>
     fsubset(stat == 'ssi') |>
     select(-stat) |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
   turnover_r <- 1 - ssi_r
-  writeRaster(turnover_r, turnover_out_f)
+  ### write to a temp path then move, so a partial file is never mistaken for done
+  tmp_f <- paste0(turnover_out_f, '.part.tif')
+  writeRaster(turnover_r, tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, turnover_out_f)
+  .write_stage_manifest(mpath_turn, set_rast, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ turnover raster: wrote ', basename(turnover_out_f))
 }
 r <- rast(turnover_out_f)
 plot(r, main = paste('spp turnover', names(r)))
@@ -278,28 +344,38 @@ plot(r, main = paste('spp turnover', names(r)))
 ```{r turnover rasters 2}
 
 turnover_ext_out_f <- here('_output/spp_turnover_maps/all_spp_turnover_extirp.tif')
+mpath_ext <- here('logs/stage_cache/community_change_turnover_extirp_rast.json')
+### also depends on the turnover raster above
+set_ext <- c(set_rast, list(turnover_rast_written = jsonlite::read_json(mpath_turn)$written))
 
-if(!file.exists(turnover_ext_out_f)) {
+if(.stage_cached(mpath_ext, set_ext, turnover_ext_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ extirp turnover raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 extirp turnover raster: building')
   extirp_r <- all_spp_turnover_df |>
     fsubset(stat == 'extirpation') |>
     select(-stat) |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
   coloniz_r <- all_spp_turnover_df |>
     fsubset(stat == 'colonization') |>
     select(-stat) |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
   extirp_ratio <- extirp_r / (extirp_r + coloniz_r)
 
   turnover_r <- rast(turnover_out_f)
 
   turnover_ext_r <- turnover_r * extirp_ratio
-  writeRaster(turnover_ext_r, turnover_ext_out_f)
+  tmp_f <- paste0(turnover_ext_out_f, '.part.tif')
+  writeRaster(turnover_ext_r, tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, turnover_ext_out_f)
+  .write_stage_manifest(mpath_ext, set_ext, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ extirp turnover raster: wrote ', basename(turnover_ext_out_f))
 }
 r <- rast(turnover_ext_out_f)
 plot(r, main = paste('spp turn (extirp only)', names(r)))
@@ -309,26 +385,33 @@ plot(r, main = paste('spp turn (extirp only)', names(r)))
 
 ```{r spp richness rasters}
 spp_rich_out_f <- here('_output/spp_turnover_maps/all_spp_richness.tif')
+mpath_rich <- here('logs/stage_cache/community_change_richness_rast.json')
 
-if(!file.exists(spp_rich_out_f)) {
+if(.stage_cached(mpath_rich, set_rast, spp_rich_out_f, force)) {
+  .progress_msg(progress, 'terse', '✅ richness raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 richness raster: building')
   nspp_df <- all_spp_turnover_df |>
     pivot_longer(cols = c('rcp45_2050', 'rcp85_2050'), names_to = 'scenario', values_to = 'value') |>
     pivot_wider(names_from = stat, values_from = value) |>
     fmutate(spp_r_current = persistence + extirpation,
             spp_r_future  = colonization + persistence) |>
-    select(cell_id, scenario, spp_r_current, spp_r_future) |>
+    select(row, col, scenario, spp_r_current, spp_r_future) |>
     pivot_wider(names_from = scenario, values_from = spp_r_future)
 
   nspp_r <- nspp_df |>
-    cell_id_to_xy(drop = TRUE) |>
+    rc_to_xy(drop = TRUE) |>
     rast(crs = crs(base_rast), ext = ext(base_rast)) |>
-    project(behr_rast, res = 5000)
+    project(behr_rast, res = behr_res)
 
-  writeRaster(round(nspp_r), spp_rich_out_f)
+  tmp_f <- paste0(spp_rich_out_f, '.part.tif')
+  writeRaster(round(nspp_r), tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, spp_rich_out_f)
+  .write_stage_manifest(mpath_rich, set_rast, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ richness raster: wrote ', basename(spp_rich_out_f))
 }
 r <- rast(spp_rich_out_f)
 plot(r, main = paste('spp richness', names(r)))
 ```
 
 :::
-

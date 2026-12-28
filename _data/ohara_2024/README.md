@@ -1,12 +1,12 @@
 # `_data/ohara_2024/` — Species Vulnerability Traits and Functional Entity Traits
 
 ## Scripts
-- `data_mgmt/data_access_vuln_traits.qmd` — downloads vulnerability framework traits and scores from KNB (skips folders that already exist)
-- `data_mgmt/data_access_funct_entities.qmd` — assembles functional entity trait table
+- `data_mgmt/data_access_vuln_traits.R` — downloads vulnerability framework scores from KNB (skips if the folder already exists)
+- `data_mgmt/data_access_funct_entities.R` — assembles functional entity trait table
 
 ## Contents
 - `spp_vuln_framework_scores/` — aggregated vulnerability scores per species and stressor (read by `get_spp_vuln()`; required by `scripts/1_map_community_change.qmd`)
-- `spp_vuln_framework_traits/` — per-species vulnerability trait values; not currently on disk (the script downloads it if missing)
+- `spp_vuln_framework_traits/` — per-species vulnerability trait values; not downloaded (no pipeline script uses it; see the header of `data_access_vuln_traits.R` for the KNB link)
 - `funct_entity_traits/` — combined trait table used to assign species to functional entities:
   - `fe_spp_traits.csv` — length, trophic level, mobility, water column position, age at maturity, fecundity per species (with AphiaID)
 

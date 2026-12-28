@@ -19,6 +19,9 @@
 *.aux.xml
 tmp/*
 
+### archive directories
+archive/
+
 ### rendered HTML and Quarto support folders
 *.html
 *_files/

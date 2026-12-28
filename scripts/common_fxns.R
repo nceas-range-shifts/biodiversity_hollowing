@@ -258,3 +258,36 @@ plot_marginal <- function(df,
           axis.text.x = element_text(family = 'Helvetica'),
           axis.title = element_blank())
 }
+
+### Timestamp string in America/Los_Angeles, for log lines and manifests.
+.timestamp <- function() {
+  format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z", tz = "America/Los_Angeles")
+}
+
+### Print a timestamped `...` if `progress` is at least `level` ("terse" < "verbose").
+.progress_msg <- function(progress, level, ...) {
+  rank <- c(quiet = 0, terse = 1, verbose = 2)
+  if (rank[[progress]] >= rank[[level]]) message(.timestamp(), " ", ...)
+  invisible()
+}
+
+### Stage-level cache check. TRUE when `force` is off, the manifest at `mpath`
+### records the same `settings` (compared with all.equal: JSON turns 12 into integer 12L), and every file in `outputs` still exists.
+.stage_cached <- function(mpath, settings, outputs, force = FALSE) {
+  if (isTRUE(force) || !file.exists(mpath)) return(FALSE)
+  old <- tryCatch(jsonlite::read_json(mpath, simplifyVector = TRUE), error = function(e) NULL)
+  !is.null(old) && isTRUE(all.equal(old$settings, settings)) && all(file.exists(outputs))
+}
+
+### Write the manifest LAST, so an interrupted run is never treated as cached.
+.write_stage_manifest <- function(mpath, settings, ...) {
+  ensure_parent_dir(mpath)
+  jsonlite::write_json(list(settings = settings, ...), mpath,
+                       auto_unbox = TRUE, pretty = TRUE, na = "null")
+}
+
+### Create the parent directory of `path` if missing (used by the stage manifest).
+ensure_parent_dir <- function(path) {
+  dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+  invisible(path)
+}

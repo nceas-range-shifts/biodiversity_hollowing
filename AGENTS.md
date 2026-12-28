@@ -4,7 +4,7 @@
 
 ## Directory structure
 
-- `data_mgmt/` — Quarto scripts named `data_access_*.qmd` that download/build raw inputs into `_data/`: `vuln_traits`, `funct_entities`, `isimip`, `bathymetry`, `eez_meow`. Run these first if a needed dataset is missing.
+- `data_mgmt/` — R scripts named `data_access_*.R` (with `progress`/`force` settings and stage-cache manifests in `logs/stage_cache/`) that download/build raw inputs into `_data/`: `vuln_traits`, `funct_entities`, `isimip`, `bathymetry`, `eez_meow`. Run these first if a needed dataset is missing.
 - `scripts/` — numbered analysis scripts run in order (`1_map_community_change`, `2_map_functional_change`, `3_map_biomass_change`, `4_test_turnover_coastal_oceanic`), then manuscript figure scripts `ms_fig1_...` to `ms_fig4_...`. `ms_fig*` write to `ms_figs/`.
 - `scripts/common_fxns.R` — shared helper functions (see below); `source(here('scripts/common_fxns.R'))` at the top of scripts.
 - `_data/` — single consolidated data directory, one subfolder per source (each has a README):

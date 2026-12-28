@@ -1,7 +1,7 @@
 # `_data/gebco_2026/` — GEBCO 2026 Global Bathymetry
 
 ## Script
-`data_mgmt/data_access_bathymetry.qmd`
+`data_mgmt/data_access_bathymetry.R`
 
 ## Contents
 - `GEBCO_2026_sub_ice_0.05.nc` — GEBCO 2026 sub-ice topo/bathymetry aggregated to 0.05° resolution

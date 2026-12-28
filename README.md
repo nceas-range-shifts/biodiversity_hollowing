@@ -24,11 +24,11 @@ flowchart LR
 
 | Script | Produces |
 |---|---|
-| `data_access_vuln_traits.qmd` | `_data/ohara_2024/spp_vuln_framework_{traits,scores}/` (KNB download) |
-| `data_access_funct_entities.qmd` | `_data/ohara_2024/funct_entity_traits/` |
-| `data_access_isimip.qmd` | `_data/isimip_2026/` (ISIMIP3b biomass projections) |
-| `data_access_bathymetry.qmd` | `_data/gebco_2026/` (GEBCO bathymetry at 0.05°) |
-| `data_access_eez_meow.qmd` | `_data/mregions_2026/` (MEOW ecoregion raster and lookups) |
+| `data_access_vuln_traits.R` | `_data/ohara_2024/spp_vuln_framework_scores/` (KNB download) |
+| `data_access_funct_entities.R` | `_data/ohara_2024/funct_entity_traits/` |
+| `data_access_isimip.R` | `_data/isimip_2026/` (ISIMIP3b biomass projections) |
+| `data_access_bathymetry.R` | `_data/gebco_2026/` (GEBCO bathymetry at 0.05°) |
+| `data_access_eez_meow.R` | `_data/mregions_2026/` (MEOW ecoregion raster and lookups) |
 
 `_data/mregions_2026/meow_lookup_complete.csv` and `world_continents.gpkg` are manual downloads (see the script).
 

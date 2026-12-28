@@ -31,6 +31,16 @@ library(collapse)
 library(cowplot)
 
 source(here('scripts/common_fxns.R'))
+
+### Stage cache: a figure is rebuilt if its PNG is missing, its input files changed (size/mtime), or force_figs is TRUE
+force_figs <- FALSE
+
+### Input files shared by every figure here; their fingerprints (size/mtime) go in each stage manifest
+fig_set <- list(
+  inputs = .file_stamp(here(c('_output/spp_turnover_maps/all_spp_richness.tif',
+                              '_output/fe_turnover_maps/all_fe_richness.tif',
+                              '_output/fe_turnover_maps/fe_spp_richness.tif')))
+)
 ```
 
 
@@ -54,7 +64,9 @@ div_pal <- c("#841859", "#FFFFEE", "#005600")
 
 fig1_f <- here('ms_figs/fig1_spp_fe_richness_change.png')
 
-if(!file.exists(fig1_f)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(fig1_f)), '.json'))
+
+if(!.stage_cached(fig_mpath, fig_set, fig1_f, force_figs)) {
 
   nspp_df <- as.data.frame(nspp_r, xy = TRUE) %>%
     fmutate(log_n = log10(spp_r_current),
@@ -127,6 +139,7 @@ if(!file.exists(fig1_f)) {
     draw_label('B', x = 0, y = 0.48, vjust = 1, hjust = 0, size = 12, fontface = 'bold')
 
   ggsave(fig1_f, plot = p, height = 12, width = 17, units = 'cm', dpi = 300)
+  .write_stage_manifest(fig_mpath, fig_set)
 }
 knitr::include_graphics(fs::path_rel(fig1_f))
 ```
@@ -136,7 +149,9 @@ knitr::include_graphics(fs::path_rel(fig1_f))
 ```{r spp and fe richness}
 figSI_f <- here('ms_figs/figS1_spp_fe_richness.png')
 
-if(!file.exists(figSI_f)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(figSI_f)), '.json'))
+
+if(!.stage_cached(fig_mpath, fig_set, figSI_f, force_figs)) {
   nspp_df <- as.data.frame(nspp_r, xy = TRUE) %>%
     fmutate(log_n = log10(spp_r_current)) %>%
     fmutate(log_n = ifelse(is.infinite(log_n), NA, log_n))
@@ -178,6 +193,7 @@ if(!file.exists(figSI_f)) {
                fontfamily = 'Helvetica', fontface = 'bold')
 
   ggsave(figSI_f, plot = p, height = 8, width = 12, units = 'cm', dpi = 300)
+  .write_stage_manifest(fig_mpath, fig_set)
 }
 knitr::include_graphics(fs::path_rel(figSI_f))
 ```
@@ -187,7 +203,9 @@ knitr::include_graphics(fs::path_rel(figSI_f))
 ```{r functional redundancy}
 figSI_f <- here('ms_figs/figS6_functional_redundancy.png')
 
-if(!file.exists(figSI_f)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(figSI_f)), '.json'))
+
+if(!.stage_cached(fig_mpath, fig_set, figSI_f, force_figs)) {
   fred_r <- nspp_fe_r / nfe_r
   names(fred_r) <- c('current', 'rcp45_2050', 'rcp85_2050')
   dfred_r <- (fred_r[[2]] - fred_r[[1]]) / fred_r[[1]]
@@ -244,6 +262,7 @@ if(!file.exists(figSI_f)) {
                fontfamily = 'Helvetica', fontface = 'bold')
 
   ggsave(figSI_f, plot = p, height = 8.5, width = 12, units = 'cm', dpi = 300)
+  .write_stage_manifest(fig_mpath, fig_set)
 }
 knitr::include_graphics(fs::path_rel(figSI_f))
 ```
@@ -255,7 +274,9 @@ knitr::include_graphics(fs::path_rel(figSI_f))
 ### in middle - based on hcl.colors(pal = 'Red-Green')
 
 figSI_f <- here('ms_figs/figS2_spp_fe_richness_change_ssp585.png')
-# if(!file.exists(figSI_f)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(figSI_f)), '.json'))
+
+if(!.stage_cached(fig_mpath, fig_set, figSI_f, force_figs)) {
 
   nspp_df <- as.data.frame(nspp_r, xy = TRUE) %>%
     fmutate(log_n = log10(spp_r_current),
@@ -328,6 +349,7 @@ figSI_f <- here('ms_figs/figS2_spp_fe_richness_change_ssp585.png')
     draw_label('B', x = 0, y = 0.48, vjust = 1, hjust = 0, size = 12, fontface = 'bold')
 
   ggsave(figSI_f, plot = p, height = 12, width = 17, units = 'cm', dpi = 300)
-# }
+  .write_stage_manifest(fig_mpath, fig_set)
+}
 knitr::include_graphics(fs::path_rel(figSI_f))
 ```

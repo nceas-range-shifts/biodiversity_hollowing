@@ -43,6 +43,9 @@ library(biscale)  ### for bivariate legend
 library(cowplot)
 
 source(here('scripts/common_fxns.R'))
+
+### Stage cache: the figure data are rebuilt if missing, if input files changed (size/mtime), if the breaks change, or if force_figs is TRUE
+force_figs <- FALSE
 ```
 
 
@@ -136,7 +139,19 @@ For biomass reduction, let's bin as -40 to -25, -25 to -10, -10 to 0, 0+ (or sim
 fe_turn_biomass_f  <- here('_output/figure_data/fig_fe_turnover_biomass.parquet')
 spp_turn_biomass_f <- here('_output/figure_data/fig_spp_turnover_biomass.parquet')
 
-if(any(!file.exists(c(fe_turn_biomass_f, spp_turn_biomass_f)))) {
+### Class breaks (in settings so changing them invalidates the cache)
+biomass_thresh <- c(-.4, -.1, -.05, 0)
+turn_breaks    <- c(.15, .25, .5)
+
+fig_mpath <- here('logs/stage_cache/ms_figs/fig4_turnover_biomass_data.json')
+fig_set   <- list(
+  inputs = .file_stamp(here(c('_output/biomass_change_maps/biomass_change_ssp585_2050.tif',
+                              '_output/spp_turnover_maps/all_spp_turnover.tif',
+                              '_output/fe_turnover_maps/all_fe_turnover.tif'))),
+  biomass_thresh = biomass_thresh, turn_breaks = turn_breaks
+  )
+
+if(!.stage_cached(fig_mpath, fig_set, c(fe_turn_biomass_f, spp_turn_biomass_f), force_figs)) {
   biomass_qtile <- biomass_r[[1]] |> 
     setNames('biomass_rcp85')
   fe_turn_qtile <- spp_turn_qtile <- spp_turn_r ### initialize three new maps
@@ -147,8 +162,6 @@ if(any(!file.exists(c(fe_turn_biomass_f, spp_turn_biomass_f)))) {
   #  -0.11225004 -0.06233479 -0.02017238 
   # quantile_fxn <- ecdf(x); quantile_fxn(c(-.10, -.05, 0))
   # [1] 0.3007701 0.5687596 0.8267221
-  biomass_thresh <- c(-.4, -.1, -.05, 0)
-
   ### NOTE - setting so positive values --> 1, lowest negative --> 4
   values(biomass_qtile) <- data.table::fcase(values(biomass_qtile) <= biomass_thresh[2], 4L,
                                              values(biomass_qtile) <= biomass_thresh[3], 3L,
@@ -164,7 +177,7 @@ if(any(!file.exists(c(fe_turn_biomass_f, spp_turn_biomass_f)))) {
   # quantile_fxn <- ecdf(values(fe_turn_r));  quantile_fxn(c(.15, .25, .5))
   # [1] 0.2892683 0.6515390 0.9699684
 
-  set_turnover_breaks <- function(r, breaks = c(.15, .25, .5)) {
+  set_turnover_breaks <- function(r, breaks = turn_breaks) {
     v <- values(r) |> as.vector()
     x <- case_when(v < breaks[1] ~ 1,
                    v < breaks[2] ~ 2,
@@ -186,6 +199,7 @@ if(any(!file.exists(c(fe_turn_biomass_f, spp_turn_biomass_f)))) {
 
   write_parquet(fe_turn_biomass_df,  fe_turn_biomass_f)
   write_parquet(spp_turn_biomass_df, spp_turn_biomass_f)
+  .write_stage_manifest(fig_mpath, fig_set)
 }
 
 fe_turn_biomass_df  <- read_parquet(fe_turn_biomass_f)

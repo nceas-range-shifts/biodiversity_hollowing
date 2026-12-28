@@ -31,6 +31,9 @@ library(collapse)
 library(cowplot)
 
 source(here('scripts/common_fxns.R'))
+
+### Stage cache: a figure is rebuilt if its PNG is missing, its input files changed (size/mtime), or force_figs is TRUE
+force_figs <- FALSE
 ```
 
 ### Read in and rasterize turnover metrics
@@ -54,7 +57,16 @@ Break turnover into extirpation and colonization components, plot as 4-panel.
 ```{r spp and fe turnover components}
 fig_file <- here('ms_figs/fig2_spp_fe_turnover_components.png')
 
-if(!file.exists(fig_file)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(fig_file)), '.json'))
+fig_set   <- list(
+  inputs = .file_stamp(here(c('_output/spp_turnover_maps/all_spp_turnover.tif', 
+                              '_output/fe_turnover_maps/all_fe_turnover.tif', 
+                              '_output/spp_turnover_maps/all_spp_turnover_extirp.tif',
+                              '_output/fe_turnover_maps/all_fe_turnover_extirp.tif'))
+                      )
+)
+
+if(!.stage_cached(fig_mpath, fig_set, fig_file, force_figs)) {
   turnover_rasts <- c(spp_turn_r[['rcp45_2050']], fe_turn_r[['rcp45_2050']])
 
   spp_turn_ext_r <- rast(here('_output/spp_turnover_maps/all_spp_turnover_extirp.tif'))
@@ -98,6 +110,7 @@ if(!file.exists(fig_file)) {
                fontface = 'bold', fontfamily = 'Helvetica', size = 12)
 
   ggsave(fig_file, plot = p_out, height = 6.6, width = 17, units = 'cm', dpi = 300)
+  .write_stage_manifest(fig_mpath, fig_set)
 }
 knitr::include_graphics(fs::path_rel(fig_file))
 ```
@@ -107,7 +120,15 @@ knitr::include_graphics(fs::path_rel(fig_file))
 ```{r spp and fe turnover components ssp5-8.5}
 fig_file <- here('ms_figs/figS3_spp_fe_turnover_components_ssp585.png')
 
-if(!file.exists(fig_file)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(fig_file)), '.json'))
+fig_set   <- list(
+  inputs = .file_stamp(here(c('_output/spp_turnover_maps/all_spp_turnover.tif', 
+                              '_output/fe_turnover_maps/all_fe_turnover.tif',
+                              '_output/spp_turnover_maps/all_spp_turnover_extirp.tif',
+                              '_output/fe_turnover_maps/all_fe_turnover_extirp.tif')))
+  )
+
+if(!.stage_cached(fig_mpath, fig_set, fig_file, force_figs)) {
   turnover_rasts <- c(spp_turn_r[['rcp85_2050']], fe_turn_r[['rcp85_2050']])
 
   spp_turn_ext_r <- rast(here('_output/spp_turnover_maps/all_spp_turnover_extirp.tif'))
@@ -151,6 +172,7 @@ if(!file.exists(fig_file)) {
                fontface = 'bold', fontfamily = 'Helvetica', size = 12)
 
   ggsave(fig_file, plot = p_out, height = 6.6, width = 17, units = 'cm', dpi = 300)
+  .write_stage_manifest(fig_mpath, fig_set)
 }
 knitr::include_graphics(fs::path_rel(fig_file))
 ```
@@ -160,12 +182,19 @@ knitr::include_graphics(fs::path_rel(fig_file))
 ```{r absolute extirp and colonization}
 fig_file <- here('ms_figs/figS4_spp_fe_turnover_components_absolute.png')
 
-# if(!file.exists(fig_file)) {
+fig_mpath <- here('logs/stage_cache/ms_figs', paste0(tools::file_path_sans_ext(basename(fig_file)), '.json'))
+fig_set   <- list(
+  inputs = .file_stamp(here(c('_output/spp_turnover_maps/all_spp_turnover.tif', 
+                              '_output/spp_turnover_maps/all_spp_community_change.parquet',
+                              '_output/fe_turnover_maps/all_fe_community_change.parquet')))
+)
+
+if(!.stage_cached(fig_mpath, fig_set, fig_file, force_figs)) {
 
   stat_to_rast <- function(df, s) {
     r <- df |> 
       fsubset(stat == s) |> 
-      cell_id_to_xy() |> 
+      rc_to_xy() |> 
       rast(crs = 'epsg:4326') |> 
       project(spp_turn_r)
     return(r)
@@ -266,7 +295,8 @@ fig_file <- here('ms_figs/figS4_spp_fe_turnover_components_absolute.png')
                hjust = 0.5, vjust = 1, fontfamily = 'Helvetica', size = 8)
  
   ggsave(fig_file, plot = p_out, height = 13, width = 17, units = 'cm', dpi = 300)
-# }
+  .write_stage_manifest(fig_mpath, fig_set)
+}
 knitr::include_graphics(fs::path_rel(fig_file))
 ```
 

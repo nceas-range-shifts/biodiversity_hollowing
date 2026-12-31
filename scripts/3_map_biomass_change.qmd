@@ -51,6 +51,26 @@ rast_df <- data.frame(repo_file = list.files(here('_data/isimip_2026/rasts'),
   select(-base_f)
 ```
 
+Settings and stage cache check (uses helpers from `common_fxns.R`).  The stage reruns if settings or any upstream file (ISIMIP rasters, richness template) changes.
+
+```{r}
+progress <- 'terse'   ### 'verbose', 'terse', or 'quiet'
+force    <- FALSE     ### TRUE ignores the stage cache and rebuilds
+hist_yrs <- c(2005, 2014)
+proj_yrs <- c(2046, 2055)
+gapfill_iter <- 5
+
+isimip_f <- here('_output/biomass_change_maps/biomass_change_ssp585_2050.tif')
+ocean_f  <- here('_output/spp_turnover_maps/all_spp_richness.tif')
+mpath_biomass <- here('logs/stage_cache/biomass_change_rast.json')
+
+set_biomass <- list(hist_yrs = hist_yrs, proj_yrs = proj_yrs, 
+                    gapfill_iter = gapfill_iter, variable = 'tcb',
+                    isimip_stamp = .file_stamp(sort(rast_df$repo_file)),
+                    ocean_stamp  = .file_stamp(ocean_f))
+biomass_cached <- .stage_cached(mpath_biomass, set_biomass, isimip_f, force)
+```
+
 Helper functions: 
 
 * `grab_rast_layers()` accesses a single `.nc` file and pulls specific years from it, then calculates mean/sd over all increments.
@@ -106,6 +126,10 @@ Best practice for ISIMIP ensemble model:
 
 For each given model/driver combination, load historical layers and projected layers.  Calc mean difference.
 ```{r}
+if(biomass_cached) {
+  .progress_msg(progress, 'terse', '✅ biomass change raster: cached, skipping model layers')
+} else {
+.progress_msg(progress, 'terse', '🔬 biomass change: calculating per-model change')
 mdl_driver_df <- rast_df |> 
   select(model, climate_driver) |> 
   distinct()
@@ -123,8 +147,9 @@ for(m in mvec) {
     ### d <- dvec[1]
 
     ### Load historical and projected layers
-    hist_r <- grab_rast_layers(m = m, d = d, c = 'historical', v = 'tcb', y = c(2005, 2014))
-    proj_r <- grab_rast_layers(m = m, d = d, c = 'ssp585', v = 'tcb', y = c(2046, 2055))
+    .progress_msg(progress, 'verbose', '   ', m, ' / ', d)
+    hist_r <- grab_rast_layers(m = m, d = d, c = 'historical', v = 'tcb', y = hist_yrs)
+    proj_r <- grab_rast_layers(m = m, d = d, c = 'ssp585', v = 'tcb', y = proj_yrs)
     
     ### Calculate mean difference
     hist_r_mean <- mean(hist_r)
@@ -139,12 +164,13 @@ for(m in mvec) {
   mdl_rast_list[[m]] <- diff_r
 }
 mdl_rast <- rast(mdl_rast_list)
+}
 ```
 
 ### Gapfill model layers
 
 ```{r}
-rast_gapfill <- function(r, w = 3, iter = 5) {
+rast_gapfill <- function(r, w = 3, iter = gapfill_iter) {
   if(iter == 1) {
     r_focal <- focal(r, w = 3, fun = "mean", na.policy = "only", na.rm = TRUE)
 
@@ -160,7 +186,7 @@ rast_gapfill <- function(r, w = 3, iter = 5) {
     r_focal  <- focal(r_filled, w = 3, fun = "mean", na.policy = "only", na.rm = TRUE)
     r_filled <- cover(r_filled, r_focal)
     na_count_after <- global(is.na(r_filled), "sum")[[1]]
-    message(sprintf("Iter %d: %d NAs -> %d NAs\n", i, na_count_before, na_count_after))
+    .progress_msg(progress, 'verbose', sprintf("Gapfill iter %d: %d NAs -> %d NAs", i, na_count_before, na_count_after))
     if (all(na_count_after == 0 | na_count_after == na_count_before)) break
   }
   return(r_filled)
@@ -168,7 +194,10 @@ rast_gapfill <- function(r, w = 3, iter = 5) {
 ```
 
 ```{r}
-mdl_rast_filled <- rast_gapfill(mdl_rast)
+if(!biomass_cached) {
+  .progress_msg(progress, 'terse', '🔬 gapfilling model layers')
+  mdl_rast_filled <- rast_gapfill(mdl_rast)
+}
 ```
 
 ### Summarize ensemble
@@ -184,12 +213,13 @@ For the ensemble model layers, reproject to Behrmann 5k resolution, mask, and ca
     * 6 (or -6) means total agreement.
 
 ```{r}
-isimip_f <- here('_output/biomass_change_maps/biomass_change_ssp585_2050.tif')
-
-# if(!file.exists(isimip_f)) {
+if(biomass_cached) {
+  .progress_msg(progress, 'terse', '✅ biomass change raster: cached, skipping')
+} else {
+  .progress_msg(progress, 'terse', '🔬 biomass change raster: building')
   ### use species richness raster (Behrmann 5 km) as template and ocean mask;
   ### land cells are NA
-  ocean_r <- rast(here('_output/spp_turnover_maps/all_spp_richness.tif'))[[1]]
+  ocean_r <- rast(ocean_f)[[1]]
 
   mdl_rast_behr <- project(mdl_rast_filled, ocean_r) |> 
     mask(ocean_r)
@@ -204,6 +234,12 @@ isimip_f <- here('_output/biomass_change_maps/biomass_change_ssp585_2050.tif')
   isimip_r <- c(mean_r, sd_r, agr_r) |> 
     setNames(c('mean_ssp585_2050', 'sd_ssp585_2050', 'agreement_ssp585_2050'))
 
-  writeRaster(isimip_r, isimip_f, overwrite = TRUE)
-# }
+  ### write to a temp path then move, so a partial file is never mistaken for done
+  ensure_parent_dir(isimip_f)
+  tmp_f <- paste0(isimip_f, '.part.tif')
+  writeRaster(isimip_r, tmp_f, overwrite = TRUE)
+  file.rename(tmp_f, isimip_f)
+  .write_stage_manifest(mpath_biomass, set_biomass, written = .timestamp())
+  .progress_msg(progress, 'terse', '✅ biomass change raster: wrote ', basename(isimip_f))
+}
 ```

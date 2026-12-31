@@ -45,14 +45,8 @@ nfe_r  <- rast(here('_output/fe_turnover_maps/all_fe_richness.tif'))[['rcp45_205
   setNames('nfe')
 
 ### Coastal (<= 200 m) vs. oceanic (> 200 m), from GEBCO bathymetry,
-### reprojected/aligned to the turnover raster grid (Behrmann, 5 km)
-bathy_r_4326 <- rast(here('_data/gebco_2026/GEBCO_2026_sub_ice_0.05.nc'))
-bathy_r_4326[bathy_r_4326 >= -200] <- 1 ### coastal (neritic)
-bathy_r_4326[bathy_r_4326 <  -200] <- 2 ### oceanic
-coastal_r <- project(bathy_r_4326, spp_turn_r) %>%
-  round() %>%
-  mask(spp_turn_r) %>%
-  setNames('zone')
+### aligned to the turnover raster grid (Behrmann, 5 km); see generate_bathy_r()
+coastal_r <- generate_bathy_r(spp_turn_r)
 
 meow_r <- rast(here('_data/mregions_2026/meow_eco_code.tif')) %>%
   setNames('eco_code')

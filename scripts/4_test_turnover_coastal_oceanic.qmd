@@ -31,6 +31,8 @@ library(tidyverse)
 library(here)
 library(terra)
 library(collapse)
+
+source(here('scripts/common_fxns.R'))
 ```
 
 ### Read in and rasterize turnover metrics
@@ -49,13 +51,7 @@ nfe_r  <- rast(here('_output/fe_turnover_maps/all_fe_richness.tif'))
 ### Read in and transform GEBCO bathymetry
 
 ```{r}
-bathy_r_4326 <- rast(here('_data/gebco_2026/GEBCO_2026_sub_ice_0.05.nc'))
-bathy_r_4326[bathy_r_4326 >= -200] <- 1 ### 1 is coastal
-bathy_r_4326[bathy_r_4326 < -200]  <- 2 ### 2 is oceanic
-
-bathy_r <- project(bathy_r_4326, spp_turn_r[[1]]) |> 
-  round() |> ### 
-  mask(spp_turn_r[[1]]) |> 
+bathy_r <- generate_bathy_r(spp_turn_r[[1]]) |> 
   setNames('depth')
 ```
 

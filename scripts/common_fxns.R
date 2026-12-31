@@ -28,6 +28,9 @@ get_spp_vuln <- function() {
   return(df)
 }
 
+### To retrieve raw (or thresholded) SDMs per species - no summarization.
+### For summarization processes performed inside DuckDB instead of R,
+### see get_sdm_summary() below!
 get_sdm <- function(aphia_id,
                     scenario = c('Current',
                                   'RCP26_2050', 'RCP26_2100',
@@ -37,7 +40,7 @@ get_sdm <- function(aphia_id,
                     colrange = NULL,     ### one or two numeric values for grid col (1 = westmost)
                     apply_thresh = TRUE,
                     batch_size = 1000,   ### files per duckdb query - tune on server
-                    threads = 60,        ### cap duckdb worker threads - shared server!
+                    threads = 30,        ### cap duckdb worker threads - shared server!
                     memory_limit = '300GB') { ### cap duckdb memory - shared server!
   ### sdm_by_rc files carry integer `row` and `col` (1-indexed, row 1 = north,
   ### col 1 = west, on the 0.05 deg global grid - 7200 cols, 3600 rows)
@@ -110,6 +113,90 @@ get_sdm <- function(aphia_id,
   return(df)
 }
 
+### Community-change summary computed inside duckdb: same thresholding and row/col
+### filters as get_sdm(apply_thresh = TRUE), but classifies each species/pixel against the
+### baseline scenario and counts across species per pixel in SQL, so only one row per
+### pixel comes back to R.  
+### For FE analysis: Each species is in exactly one group (taxon or FE), so pass
+### that group's aphia_ids.  
+### Returns long format: stat, row, col, then one column per
+### future scenario; stat = extirpation, colonization, persistence, ssi (SSI = 2a/(2a+b+c)).
+### Species present = value >= its cutoff; NA (below cutoff or missing) = absent.
+get_sdm_summary <- function(aphia_id,
+                            scenario = c('current', 'rcp45_2050', 'rcp85_2050'),
+                            baseline = 'current',
+                            rowrange = NULL,     ### one or two numeric values for grid row (1 = northmost)
+                            colrange = NULL,     ### one or two numeric values for grid col (1 = westmost)
+                            batch_size = 1000,   ### files per duckdb query
+                            threads = 30,        ### cap duckdb worker threads - shared server!
+                            memory_limit = '300GB') { ### cap duckdb memory - shared server!
+  future_scens <- setdiff(scenario, baseline)
+  filestem <- here_aquax('sdm_by_rc/FINAL_EMSDM_EMMEAN_SP_%s.parquet')
+  all_files <- sprintf(filestem, aphia_id)
+  batches <- split(all_files, ceiling(seq_along(all_files) / batch_size))
+
+  con <- duckdb::dbConnect(duckdb::duckdb())
+  if(!is.null(threads)) DBI::dbExecute(con, sprintf('SET threads=%d;', threads))
+  if(!is.null(memory_limit)) DBI::dbExecute(con, sprintf("SET memory_limit='%s';", memory_limit))
+  on.exit(duckdb::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  ### presence test; COALESCE so NULL counts as absent (NOT NULL would otherwise be NULL)
+  pres <- \(s) sprintf('COALESCE(%s >= cutoff, FALSE)', s)
+  cnt <- \(cond, nm) sprintf('CAST(SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS INTEGER) AS %s', cond, nm)
+
+  stat_names <- c('extirpation', 'colonization', 'persistence')
+  cnt_cols <- as.vector(outer(future_scens, stat_names, paste, sep = '_'))  ### <scen>_<stat>
+  cnt_exprs <- unlist(lapply(future_scens, \(s) c(
+    cnt(paste(pres(baseline), 'AND NOT', pres(s)), paste0(s, '_extirpation')),
+    cnt(paste('NOT', pres(baseline), 'AND', pres(s)), paste0(s, '_colonization')),
+    cnt(paste(pres(baseline), 'AND', pres(s)), paste0(s, '_persistence')))))
+
+  ### keep a pixel/species row only if at least one scenario cleared its cutoff (as in get_sdm)
+  where_clauses <- c(
+    paste0('(', paste(pres(scenario), collapse = ' OR '), ')'),
+    if(!is.null(rowrange)) paste0('"row" >= ', min(rowrange), ' AND "row" <= ', max(rowrange)),
+    if(!is.null(colrange)) paste0('"col" >= ', min(colrange), ' AND "col" <= ', max(colrange)))
+
+  process_batch <- function(files) {
+    file_list_sql <- paste0('[', paste0("'", files, "'", collapse = ', '), ']')
+    query_str <- paste0(
+      'SELECT "row", "col", ', paste(cnt_exprs, collapse = ', '), ' ',
+      'FROM read_parquet(', file_list_sql, ', union_by_name=true) ',
+      'WHERE ', paste(where_clauses, collapse = ' AND '), ' ',
+      'GROUP BY "row", "col"')
+    DBI::dbGetQuery(con, query_str)
+  }
+
+  ### counts are additive across file batches
+  batch_df <- collapse::rowbind(lapply(batches, process_batch))
+
+  ### no species/pixels in this slice: return an empty frame (callers write a placeholder);
+  ### grouped fsummarize() errors on zero rows
+  if(nrow(batch_df) == 0) {
+    return(data.frame(stat = character(), row = integer(), col = integer(),
+                      setNames(rep(list(numeric()), length(future_scens)), future_scens)))
+  }
+
+  wide <- batch_df |>
+    collapse::fgroup_by(row, col) |>
+    collapse::fsummarize(across(all_of(cnt_cols), collapse::fsum))
+
+  for(s in future_scens) {
+    pers <- wide[[paste0(s, '_persistence')]]
+    wide[[paste0(s, '_ssi')]] <- 2 * pers /
+      (2 * pers + wide[[paste0(s, '_extirpation')]] + wide[[paste0(s, '_colonization')]])
+  }
+
+  stat_long <- \(k) wide |>
+    collapse::get_vars(c('row', 'col', paste(future_scens, k, sep = '_'))) |>
+    setNames(c('row', 'col', future_scens)) |>
+    collapse::fmutate(stat = k)
+
+  lapply(c(stat_names, 'ssi'), stat_long) |>
+    collapse::rowbind() |>
+    collapse::colorder(stat, row, col)
+}
+
 ### Row/col (as in sdm_by_rc) -> cell-center x/y in degrees on the global 0.05 deg
 ### grid: row 1 is the northmost row, col 1 the westmost column.
 rc_to_xy <- function(df, row_col = 'row', col_col = 'col', res = 0.05, drop = TRUE) {
@@ -133,6 +220,24 @@ xy_to_rc <- function(df, x_col = 'x', y_col = 'y', res = 0.05, drop = TRUE) {
     select(row, col, everything())
   if(drop) df <- df |> select(-all_of(c(x_col, y_col)))
   return(df)
+}
+
+### Coastal (1) vs oceanic (2) zones from GEBCO bathymetry, projected onto the
+### grid of `template_r` (the Behrmann 5 km turnover/richness rasters) and masked
+### to its non-NA cells. Elevation >= `coast_depth` (m) is coastal, so land that
+### survives the mask is coded 1. Returns a one-layer SpatRaster named `zone`.
+### Shared by script 4 and ms_fig3 so the classification is identical.
+generate_bathy_r <- function(template_r,
+                             coast_depth = -200,
+                             bathy_f = here::here('_data/gebco_2026/GEBCO_2026_sub_ice_0.05.nc')) {
+  bathy_r_4326 <- terra::rast(bathy_f)
+  bathy_r_4326[bathy_r_4326 >= coast_depth] <- 1 ### coastal (neritic)
+  bathy_r_4326[bathy_r_4326 <  coast_depth] <- 2 ### oceanic
+
+  terra::project(bathy_r_4326, template_r) |> 
+    round() |> 
+    terra::mask(template_r) |> 
+    setNames('zone')
 }
 
 sample_decomp <- function(df) {

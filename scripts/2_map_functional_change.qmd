@@ -38,13 +38,17 @@ Once complete for each taxon, then combine and calculate across all taxa.
 ### Settings
 
 ```{r settings}
-progress <- 'terse'     ### 'verbose', 'terse', or 'quiet' (verbose is chatty: one line per FE slice)
+progress <- 'verbose'   ### 'verbose', 'terse', or 'quiet' (verbose is chatty: one line per FE slice)
 force    <- FALSE       ### TRUE ignores the stage cache and rebuilds every stage
 
 scenario <- c('current', 'rcp45_2050', 'rcp85_2050')
 
 res      <- 0.05             ### grid resolution (deg) of sdm_by_rc
 yslice_w <- 5                ### slice width in degrees of latitude
+### benchmarked get_sdm_summary() on an equatorial band (warm cache, 16 duckdb threads):
+### fish (11k spp) 2/5/10 deg = 6.7/3.7/2.9 s per deg, peak RSS 7/12/22 GB;
+### corals (1k spp) 5/10 deg = 0.54/0.46 s per deg, peak RSS 9/15 GB.
+### 5 deg is most of the speedup at a modest memory cost.
 
 behr_crs <- '+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs'
 behr_res <- 5000             ### Behrmann resolution (m)
@@ -142,6 +146,7 @@ future_scens <- scenario[scenario != 'current']
 
 for(f_e in fe_vec) {
   ### f_e <- fe_vec[1]
+  ### f_e <- 'tiny_sec_sed_pelagic'
 
   out_f <- sprintf(out_fstem, f_e)
   fe_df <- spp_fe_df |>
@@ -187,56 +192,26 @@ for(f_e in fe_vec) {
     .progress_msg(progress, 'verbose', '🔬 ', f_e, ' slice ', i, '/', yslice_n,
                   ' (rows ', rowrange[1], '-', rowrange[2], ')')
     
-    ########################################
-    ###  get sdms for this slice and FE  ###
-    ########################################
-    sdm_df <- get_sdm(aphia_id = fe_df$aphia_id |> unique(), 
-                      scenario = scenario,
-                      rowrange = rowrange,
-                      apply_thresh = TRUE)
-    if(nrow(sdm_df) == 0) {
-      ### no spp here, save placeholder and move on!
+    ########################################################
+    ### summarize sdms for this slice and FE ###
+    ########################################################
+    ### duckdb thresholds each spp/pixel, classifies it vs. current as persistent,
+    ### extirpated, or colonized, and counts across spp for each pixel (plus SSI =
+    ### 2a / (2a + b + c)); returns long format: stat, row, col, one column per future
+    ### scenario, with stat = extirpation, colonization, persistence, ssi
+    sdm_out <- get_sdm_summary(aphia_id = fe_df$aphia_id |> unique(),
+                               scenario = scenario,
+                               rowrange = rowrange)
+
+    if(nrow(sdm_out) == 0) {
+      ### for empty set, write out placeholder files
       .progress_msg(progress, 'verbose', '   (no cells in slice; writing placeholder)')
-      write_parquet(data.frame(), tmp_out_f)
+      arrow::write_parquet(data.frame(), tmp_out_f)
       next()
     }
 
-    ### Reclassify each spp/pixel as persistent, extirpated, or colonized
-    sdm_reclass <- sdm_df |>
-      ### present = 1, absent = 0
-      fmutate(across(all_of(scenario), \(z) !is.na(z))) %>% ### magrittr for .$ notation
-      ### extirp = 1 + 0 = 1; coloniz = 0 + 2 = 2; persist = 1 + 2 = 3
-      fmutate(across(all_of(future_scens), \(z) .$current + z*2))
-    
-    ### Summarize across species for each pixel
-    reclass_vec <- c('extirpation', 'colonization', 'persistence')
-    sdm_summary <- parallel::mclapply(mc.cores = length(reclass_vec),
-        X = seq_along(reclass_vec),
-        FUN = function(i) {
-          sdm_reclass |>
-            fgroup_by(row, col) |>
-            fsummarize(across(all_of(future_scens), \(z) sum(z == i)))
-        }) |> 
-      setNames(reclass_vec) |>
-      collapse::rowbind(idcol = 'stat') |>
-      fmutate(stat = as.character(stat))
-    
-    ### Calculate SSI from persistence/extirp/colonization
-    sdm_ssi_df <- lapply(
-        X = future_scens,
-        FUN = function(sc) {
-          ### sc <- future_scens[1]
-          ssi_df <- sdm_summary |>
-            select(row, col, stat, scenario = all_of(sc)) |>
-            pivot_wider(names_from = 'stat', values_from = 'scenario') |>
-            fmutate(ssi = 2 * persistence / (2 * persistence + extirpation + colonization)) |>
-            select(row, col, !!sc := ssi)
-        }) |>
-      purrr::reduce(.f = full_join, by = c('row', 'col')) |>
-      fmutate(stat = 'ssi')
-      
     ### write out to tmp file
-    arrow::write_parquet(rowbind(sdm_summary, sdm_ssi_df), tmp_out_f)
+    arrow::write_parquet(sdm_out, tmp_out_f)
     
   } ### END ITERATION OVER SLICES
 
@@ -250,7 +225,7 @@ for(f_e in fe_vec) {
     X = tmp_fs,
     FUN = arrow::read_parquet,
   ) |>
-    bind_rows()
+    rowbind()
 
   ### write to a temp path then move, so a partial file is never mistaken for done
   arrow::write_parquet(complete_fe_turnover_df, paste0(out_f, '.part'))
@@ -413,7 +388,8 @@ if(.stage_cached(mpath_turn, set_rast, turnover_out_f, force)) {
   .progress_msg(progress, 'terse', '✅ FE turnover raster: wrote ', basename(turnover_out_f))
 }
 
-plot(rast(turnover_out_f), main = 'spp turnover')
+r <- rast(turnover_out_f)
+plot(r, main = paste('FE turnover', names(r)))
 ```
 
 #### Turnover raster (extirp only)
@@ -455,7 +431,8 @@ if(.stage_cached(mpath_ext, set_ext, turnover_ext_out_f, force)) {
   .progress_msg(progress, 'terse', '✅ FE extirp turnover raster: wrote ', basename(turnover_ext_out_f))
 }
 
-plot(rast(turnover_ext_out_f), main = 'FE turnover (extirp only)')
+r <- rast(turnover_ext_out_f)
+plot(r, main = paste('FE turnover (extirp only)', names(r)))
 
 ```
 
@@ -488,7 +465,8 @@ if(.stage_cached(mpath_rich, set_rast, fe_rich_out_f, force)) {
   .write_stage_manifest(mpath_rich, set_rast, written = .timestamp())
   .progress_msg(progress, 'terse', '✅ FE richness raster: wrote ', basename(fe_rich_out_f))
 }
-plot(rast(fe_rich_out_f), main = 'fe richness')
+r <- rast(fe_rich_out_f)
+plot(r, main = paste('FE richness', names(r)))
 
 ```
 
@@ -515,7 +493,8 @@ if(.stage_cached(mpath_spp_rich, set_rast, fe_spp_rich_out_f, force)) {
   .write_stage_manifest(mpath_spp_rich, set_rast, written = .timestamp())
   .progress_msg(progress, 'terse', '✅ FE-spp richness raster: wrote ', basename(fe_spp_rich_out_f))
 }
-plot(rast(fe_spp_rich_out_f), main = 'spp richness (fe spp only)')
+r <- rast(fe_spp_rich_out_f)
+plot(r, main = paste('spp richness (FE spp only)', names(r)))
 
 ```
 

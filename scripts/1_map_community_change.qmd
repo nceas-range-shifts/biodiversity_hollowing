@@ -24,7 +24,7 @@ For each pixel, identify for each scenario the changes in community composition 
 
 ## Methods
 
-* Read in SDMs (by slice) for all species in taxon as long data frame
+* Read in SDMs (by slice) for all species in each taxon as long data frame
 * For each scenario, by row (spp and pixel) classify from presence/absence to persistence/colonization/extirpation
 * Group by pixel and classification, and summarize
 * Group by pixel and summarize SSI
@@ -41,8 +41,11 @@ force    <- FALSE       ### TRUE ignores the stage cache and rebuilds every stag
 scenario <- c('current', 'rcp45_2050', 'rcp85_2050')
 
 res <- 0.05                  ### grid resolution (deg) of sdm_by_rc
-yslice_w_default <- 5        ### slice width in degrees of latitude
-yslice_w_fish    <- 2        ### fish is a huge taxon, so use smaller slices
+yslice_w <- 5                ### slice width in degrees of latitude
+### benchmarked get_sdm_summary() on an equatorial band (warm cache, 16 duckdb threads):
+### fish (11k spp) 2/5/10 deg = 6.7/3.7/2.9 s per deg, peak RSS 7/12/22 GB;
+### corals (1k spp) 5/10 deg = 0.54/0.46 s per deg, peak RSS 9/15 GB.
+### 5 deg is most of the speedup at a modest memory cost, so it is used for all taxa.
 
 behr_crs <- '+proj=cea +lat_ts=30 +lon_0=0 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs'
 behr_res <- 5000             ### Behrmann resolution (m)
@@ -109,7 +112,6 @@ for(tx in tx_vec) {
 
   ### slice the globe into horizontal bands of grid rows (sdm_by_rc is indexed by
   ### row/col; row 1 is the northmost row)
-  yslice_w <- ifelse(tx == 'fish', yslice_w_fish, yslice_w_default)
   yslice_n <- 180 / yslice_w              ### number of horizontal slices
   px_per_deg <- 1 / res                   ### grid rows per degree latitude
 
@@ -153,60 +155,28 @@ for(tx in tx_vec) {
     .progress_msg(progress, 'verbose', '🔬 ', tx, ' slice ', i, '/', yslice_n,
                   ' (rows ', rowrange[1], '-', rowrange[2], ')')
     
-    #########################################
-    ### get sdms for this slice and taxon ###
-    #########################################
-    sdm_df <- get_sdm(aphia_id = tx_df$aphia_id |> unique(), 
-                      scenario = scenario,
-                      rowrange = rowrange,
-                      apply_thresh = TRUE)
+    ##########################################################
+    ### summarize sdms for this slice and taxon  in DuckDB ###
+    ##########################################################
+    ### duckdb thresholds each spp/pixel, classifies it vs. current as persistent,
+    ### extirpated, or colonized, and counts across spp for each pixel (plus SSI =
+    ### 2a / (2a + b + c)); returns long format: stat, row, col, one column per future
+    ### scenario, with stat = extirpation, colonization, persistence, ssi
+    ### NOTE: for per-species data, use get_sdm() - e.g., for a different
+    ### summarization process
+    sdm_out <- get_sdm_summary(aphia_id = tx_df$aphia_id |> unique(),
+                               scenario = scenario,
+                               rowrange = rowrange)
 
-    ### FOR EACH SCENARIO:
-    future_scens <- scenario[scenario != 'current']
-
-    ### Reclassify each spp/pixel as persistent, extirpated, or colonized
-    sdm_reclass <- sdm_df |>
-      ### present = 1, absent = 0
-      fmutate(across(all_of(scenario), \(z) !is.na(z))) %>% ### magrittr for .$ notation
-      ### extirp = 1 + 0 = 1; coloniz = 0 + 2 = 2; persist = 1 + 2 = 3
-      fmutate(across(all_of(future_scens), \(z) .$current + z*2))
-    
-    ### Summarize across species for each pixel
-    reclass_vec <- c('extirpation', 'colonization', 'persistence')
-    sdm_summary <- parallel::mclapply(mc.cores = length(reclass_vec),
-        X = seq_along(reclass_vec),
-        FUN = function(i) {
-          sdm_reclass |>
-            fgroup_by(row, col) |>
-            fsummarize(across(all_of(future_scens), \(z) sum(z == i)))
-        }) |> 
-      setNames(reclass_vec) |>
-      collapse::rowbind(idcol = 'stat') |>
-      fmutate(stat = as.character(stat))
-
-    if(nrow(sdm_summary) == 0) {
+    if(nrow(sdm_out) == 0) {
       ### for empty set, write out placeholder files
       .progress_msg(progress, 'verbose', '   (no cells in slice; writing placeholder)')
       arrow::write_parquet(data.frame(), tmp_out_f)
       next()
     }
-    
-    ### Calculate SSI from persistence/extirp/colonization
-    sdm_ssi_df <- parallel::mclapply(mc.cores = length(future_scens),
-        X = future_scens,
-        FUN = function(sc) {
-          ### sc <- future_scens[1]
-          ssi_df <- sdm_summary |>
-            select(row, col, stat, scenario = all_of(sc)) |>
-            pivot_wider(names_from = 'stat', values_from = 'scenario') |>
-            fmutate(ssi = 2 * persistence / (2 * persistence + extirpation + colonization)) |>
-            select(row, col, !!sc := ssi)
-        }) |>
-      purrr::reduce(.f = full_join, by = c('row', 'col')) |>
-      fmutate(stat = 'ssi')
-      
+
     ### write out to tmp file
-    arrow::write_parquet(rowbind(sdm_summary, sdm_ssi_df), tmp_out_f)
+    arrow::write_parquet(sdm_out, tmp_out_f)
     
   } ### END ITERATION OVER SLICES
 

@@ -47,6 +47,10 @@ flowchart LR
 
 `scripts/common_fxns.R` holds shared helpers and is sourced at the top of each script.
 
+## Grid conventions
+
+All rasters and tables share a global lon-lat grid at 0.05° (7200 columns x 3600 rows). Each cell is identified by integer `row` and `col` (1-indexed; row 1 is the northmost row, col 1 the westmost column). The AquaX `sdm_by_rc` files and the outputs of scripts 1 and 2 use these columns. `rc_to_xy()` and `xy_to_rc()` in `scripts/common_fxns.R` convert to and from cell-center longitude/latitude. Scripts 1 and 2 work through the globe in 5° latitude slices (36 slices of 100 rows each). Figures and the downstream scripts use rasters projected to a Behrmann equal-area grid at 5 km.
+
 ## Folder layout
 
 | Folder | Contents |
@@ -63,4 +67,4 @@ AquaX SDM source data live outside the repo at `/home/shares/data-aquax/` (read-
 ## Notes
 
 - Several figure scripts (`ms_fig1`, `ms_fig2`, `ms_fig4` data) skip regeneration if the output already exists. Delete the file to refresh after upstream reruns.
-- Scripts 1 and 2 are long-running and use DuckDB on a shared server; see `get_sdm()` for thread and memory caps.
+- Scripts 1 and 2 are long-running and use DuckDB on a shared server; the species summaries are computed in DuckDB by `get_sdm_summary()` in `scripts/common_fxns.R`, which caps threads and memory (see its `threads` and `memory_limit` arguments). Finished slices are saved in `tmp/`, so an interrupted run resumes where it stopped.

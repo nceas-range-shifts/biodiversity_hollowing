@@ -18,18 +18,20 @@
 
 ## Grid conventions
 
-Rasters/tables use a global lon-lat grid, default resolution `res = 0.05`, `ncols = 360/res`, with a 1-indexed row-major `cell_id` (row 1 = cells 1..ncols, scanning left to right). Outputs for mapping and analysis are projected to a Behrmann equal-area grid (`+proj=cea +lat_ts=30 ...`) at 5 km. Convert between cell_id and coordinates with the helpers in `scripts/common_fxns.R`:
+Rasters/tables use a global lon-lat grid at `res = 0.05` degrees (7200 columns x 3600 rows). Each cell is indexed by integer `row` and `col` (both 1-indexed): row 1 is the northmost row (lat 90 to 89.95) and col 1 is the westmost column (lon -180 to -179.95). The AquaX `sdm_by_rc` parquet files and the outputs of scripts 1 and 2 carry `row` and `col` columns. Outputs for mapping and analysis are projected to a Behrmann equal-area grid (`+proj=cea +lat_ts=30 ...`) at 5 km. Convert between row/col and cell-center coordinates (degrees) with the helpers in `scripts/common_fxns.R`:
 
-- `cell_id_to_xy(df, cell_id_col = 'cell_id', res = 0.05, drop = TRUE)` — cell_id → x/y cell-center coordinates.
-- `xy_to_cell_id(df, x_col = 'x', y_col = 'y', res = 0.05, drop = TRUE)` — inverse of the above.
-- `calc_cellrange(i, yslice_w, res = 0.05)` — computes a `cell_id` range for a latitude slice, for chunked/batched processing.
+- `rc_to_xy(df, row_col = 'row', col_col = 'col', res = 0.05, drop = TRUE)` — row/col → x/y cell-center coordinates.
+- `xy_to_rc(df, x_col = 'x', y_col = 'y', res = 0.05, drop = TRUE)` — inverse of the above.
+
+Scripts 1 and 2 process the globe in horizontal slices of grid rows: slice `i` of width `yslice_w` degrees covers rows `(i - 1) * yslice_w / res + 1` to `i * yslice_w / res`. All taxa and functional entities use `yslice_w = 5` (benchmarked; see the comment in script 1).
 
 ## Key helper functions (`scripts/common_fxns.R`)
 
 - `here_aquax(f, ...)` — builds a path under the shared AquaX data directory.
 - `get_aquax_meta(meta, sdm = TRUE)` — loads AquaX species metadata.
 - `get_spp_vuln()` — loads the species vulnerability framework tables from `_data/ohara_2024/...`.
-- `get_sdm(aphia_id, scenario, cellrange, apply_thresh, batch_size, threads, memory_limit)` — reads per-species SDM parquet files via DuckDB, with thresholding and batching for scale.
+- `get_sdm(aphia_id, scenario, rowrange, colrange, apply_thresh, batch_size, threads, memory_limit)` — reads per-species SDM parquet files via DuckDB (one row per species and cell), with thresholding and batching for scale. `rowrange`/`colrange` take one or two grid indices.
+- `get_sdm_summary(aphia_id, scenario, baseline, rowrange, colrange, batch_size, threads, memory_limit)` — does the community-change summary inside DuckDB: classifies each species/cell against the baseline scenario and returns per-cell counts (extirpation, colonization, persistence) and SSI in long format (`stat`, `row`, `col`, one column per future scenario). Used by scripts 1 and 2; pass the species of one taxon or functional entity per call.
 - `sample_decomp(df)` — pools mean/sd/n across grouped samples (e.g. across species within a cell) using `collapse`.
 - `plot_map()`, `map_theme()`, `plot_marginal()` — plotting helpers for the manuscript figures (Behrmann projection maps and marginal plots).
 
@@ -55,5 +57,5 @@ Rasters/tables use a global lon-lat grid, default resolution `res = 0.05`, `ncol
 - Treat `/home/shares/data-aquax/` (via `here_aquax()`) as **read-only**; never write, delete, or modify files there.
 - Before overwriting or deleting existing files in `_data/`, `_output/`, or elsewhere, confirm with the user first — these are expensive to regenerate.
 - Do not assume `_data_raw/` still exists; all raw and processed data live under a single `_data/` directory.
-- When adding new grid-indexed data, follow the existing `cell_id`/`x`/`y` conventions above rather than introducing a new indexing scheme.
+- When adding new grid-indexed data, follow the existing `row`/`col` (and `x`/`y` cell-center) conventions above rather than introducing a new indexing scheme.
 - Do not read in data files (.csv, .parquet) as input tokens unless explicitly asked to do so.
